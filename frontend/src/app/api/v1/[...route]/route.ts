@@ -34,6 +34,8 @@ import {
   pgToggleUserStatus,
   pgToggleAgencyApproval,
   pgOverrideBooking,
+  pgCreateReview,
+  pgCreateAuditLog,
 } from "@/lib/prismaDb";
 import {
   sanitizePgUser,
@@ -517,7 +519,9 @@ export async function GET(
       return jsonResponse({ message: "vehicleId, startDate, and endDate are required" }, 400, startMs, path);
     }
 
-    const vehicle = serverStore.vehicles.find((v) => v.id === vehicleId && !v.isDeleted);
+    const vehicle: any = dbGate.usePg
+      ? await pgGetVehicleById(vehicleId)
+      : serverStore.vehicles.find((v) => v.id === vehicleId && !v.isDeleted);
     if (!vehicle) {
       return jsonResponse({ message: "Vehicle not found" }, 404, startMs, path);
     }
@@ -579,7 +583,30 @@ export async function GET(
     const taxAmount = Math.round(basePrice * 0.18 * 100) / 100;
     const totalAmount = basePrice + taxAmount + securityDeposit;
 
-    const availability = computeVehicleAvailability(vehicleId, start, end);
+    let availability: { available: boolean; reason?: string };
+    if (dbGate.usePg) {
+      if (vehicle.status !== "AVAILABLE") {
+        availability = { available: false, reason: `Vehicle is currently ${vehicle.status}` };
+      } else if (vehicle.approvalStatus !== "APPROVED") {
+        availability = { available: false, reason: "Vehicle listing is pending admin approval" };
+      } else {
+        const bookedOverlap = (vehicle.bookedRanges || []).find(
+          (b: any) => start < new Date(b.endDate) && end > new Date(b.startDate)
+        );
+        const maintOverlap = (vehicle.maintenanceRanges || []).find(
+          (m: any) => start < new Date(m.endDate) && end > new Date(m.startDate)
+        );
+        if (bookedOverlap) {
+          availability = { available: false, reason: "Vehicle is already reserved for these dates" };
+        } else if (maintOverlap) {
+          availability = { available: false, reason: `Scheduled maintenance: ${maintOverlap.reason}` };
+        } else {
+          availability = { available: true };
+        }
+      }
+    } else {
+      availability = computeVehicleAvailability(vehicleId, start, end);
+    }
 
     const applicableRate =
       durationType === "MONTHLY"
@@ -1927,8 +1954,13 @@ export async function POST(
 
   // 11. Review: POST /bookings/:id/review (Customer who owns completed booking)
   if (route[0] === "bookings" && route[2] === "review") {
-    const auth = requireRoles(request, ["CUSTOMER"]);
+    const auth = await requireRolesAsync(request, ["CUSTOMER"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const res = await pgCreateReview(auth.user!.id, route[1], body);
+      if (res.status >= 400) return jsonResponse({ message: res.message }, res.status, startMs, path);
+      return jsonResponse({ success: true, message: "Review submitted successfully", data: res.data }, 201, startMs, path);
+    }
     const booking = serverStore.bookings.find((b) => b.id === route[1]);
     if (!booking) return jsonResponse({ message: "Booking not found" }, 404, startMs, path);
     if (booking.customerId !== auth.user!.id) {
@@ -1939,8 +1971,12 @@ export async function POST(
 
   // 12. Admin Audit Log: POST /admin/audit-logs (Admin only)
   if (path === "admin/audit-logs") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const newLog = await pgCreateAuditLog(auth.user!, body);
+      return jsonResponse({ success: true, data: newLog }, 201, startMs, path);
+    }
 
     const newLog = {
       id: `log-${Date.now()}`,

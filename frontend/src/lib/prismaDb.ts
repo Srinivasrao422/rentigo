@@ -939,4 +939,57 @@ export async function pgOverrideBooking(bookingId: string, adminUser: any, body:
   });
 }
 
+export async function pgCreateReview(customerId: string, bookingId: string, body: any) {
+  const prisma = getPrismaClient()!;
+  const booking = await prisma.booking.findUnique({ where: { id: bookingId } });
+  if (!booking) return { status: 404, message: "Booking not found" };
+  if (booking.customerId !== customerId) {
+    return { status: 403, message: "Forbidden: cannot review another customer's booking" };
+  }
+  if (booking.status !== "COMPLETED") {
+    return { status: 400, message: "Only completed rentals can be reviewed" };
+  }
+  const existing = await prisma.review.findUnique({ where: { bookingId } });
+  if (existing) {
+    return { status: 409, message: "A review already exists for this booking" };
+  }
+  const rating = Math.min(5, Math.max(1, Number(body.rating) || 5));
+  const review = await prisma.review.create({
+    data: {
+      bookingId,
+      vehicleId: booking.vehicleId,
+      customerId,
+      rating,
+      comment: typeof body.comment === "string" ? body.comment.trim() : null,
+    },
+  });
+  return { status: 201, data: review };
+}
+
+export async function pgCreateAuditLog(adminUser: any, body: any) {
+  const prisma = getPrismaClient()!;
+  const log = await prisma.auditLog.create({
+    data: {
+      userId: adminUser.id,
+      action: body.action || "MANUAL_AUDIT_ENTRY",
+      entity: body.targetType || "SYSTEM",
+      entityId: body.targetId || "system",
+      details: {
+        message: body.details || "Administrative event logged",
+        actorName: `${adminUser.firstName} ${adminUser.lastName}`,
+        actorRole: adminUser.role,
+      },
+    },
+  });
+  return {
+    id: log.id,
+    timestamp: log.createdAt.toISOString(),
+    actorName: `${adminUser.firstName} ${adminUser.lastName}`,
+    actorRole: adminUser.role,
+    action: log.action,
+    targetType: log.entity,
+    targetId: log.entityId || "system",
+    details: body.details || "Administrative event logged",
+  };
+}
 
