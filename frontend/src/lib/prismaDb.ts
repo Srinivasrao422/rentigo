@@ -190,8 +190,9 @@ export async function pgCreateBooking(customerId: string, body: any) {
   const start = new Date(body.startDate);
   const end = new Date(body.endDate);
 
-  return prisma.$transaction(
-    async (tx) => {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
       const vehicle = await tx.vehicle.findUnique({
         where: { id: body.vehicleId },
         include: { pricing: true, agency: true },
@@ -273,9 +274,18 @@ export async function pgCreateBooking(customerId: string, body: any) {
       });
 
       return { booking };
-    },
-    { isolationLevel: "Serializable" }
-  );
+      },
+      { isolationLevel: "Serializable" }
+    );
+  } catch (err: any) {
+    if (err?.code === "P2034" || err?.message?.includes("could not serialize")) {
+      return {
+        error: "Booking conflict: vehicle was just reserved by another customer. Please retry.",
+        status: 409,
+      };
+    }
+    throw err;
+  }
 }
 
 export async function pgGetSavedVehicles(userId: string) {
