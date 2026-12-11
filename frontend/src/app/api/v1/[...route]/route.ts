@@ -56,6 +56,7 @@ import {
   pgRevokeOtherSessions,
   pgDeleteAccountRequest,
   pgUpdateProfile,
+  checkPgRateLimit,
 } from "@/lib/prismaAuthDb";
 import {
   generateBase32Secret,
@@ -64,7 +65,13 @@ import {
   generateRecoveryCodes,
   hashTokenSha256,
 } from "@/lib/totp";
-import { sendVerificationEmail, sendPasswordResetEmail } from "@/lib/emailService";
+import {
+  sendVerificationEmail,
+  sendPasswordResetEmail,
+  verifyResendWebhookSignature,
+  processResendWebhookEvent,
+  hashRecipientEmail,
+} from "@/lib/emailService";
 import {
   authenticateRequest,
   authenticateRequestAsync,
@@ -1089,11 +1096,41 @@ export async function POST(
   const path = route.join("/");
   const dbGate = await ensureDatabaseGate();
   if (dbGate.errorResponse) return dbGate.errorResponse;
+
+  // 0. Resend Delivery Webhook (raw body Svix HMAC-SHA256 verification)
+  if (path === "webhooks/resend") {
+    const rawBody = await request.text();
+    const secret = process.env.RESEND_WEBHOOK_SECRET || "";
+    const valid = verifyResendWebhookSignature({
+      rawBody,
+      svixId: request.headers.get("svix-id"),
+      svixTimestamp: request.headers.get("svix-timestamp"),
+      svixSignature: request.headers.get("svix-signature"),
+      secret,
+    });
+    if (!valid) {
+      return jsonResponse({ message: "Invalid webhook signature" }, 401, startMs, path);
+    }
+    let event: any = {};
+    try {
+      event = JSON.parse(rawBody);
+    } catch {
+      return jsonResponse({ message: "Invalid JSON payload" }, 400, startMs, path);
+    }
+    const result = await processResendWebhookEvent(event);
+    return jsonResponse({ success: true, ...result }, 200, startMs, path);
+  }
+
   const body = await request.json().catch(() => ({}));
+  const clientIp = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1";
 
   // 1. Auth: Login (rate limited + real password check + TOTP/recovery MFA + session tracking)
   if (path === "auth/login") {
-    if (!checkAuthRateLimit(request)) {
+    const allowed = dbGate.usePg
+      ? (await checkPgRateLimit(`login:ip:${clientIp}`, 30, 15 * 60 * 1000)) &&
+        (!body?.email || (await checkPgRateLimit(`login:acct:${hashRecipientEmail(String(body.email))}`, 10, 15 * 60 * 1000)))
+      : checkAuthRateLimit(request);
+    if (!allowed) {
       return jsonResponse(
         { message: "Too many login attempts. Please wait 15 minutes before retrying." },
         429,
@@ -1190,7 +1227,10 @@ export async function POST(
 
   // 2. Auth: Register (rate limited + role allowlist + hashed password + verification email)
   if (path === "auth/register") {
-    if (!checkAuthRateLimit(request)) {
+    const allowed = dbGate.usePg
+      ? await checkPgRateLimit(`register:ip:${clientIp}`, 30, 15 * 60 * 1000)
+      : checkAuthRateLimit(request);
+    if (!allowed) {
       return jsonResponse(
         { message: "Too many registration attempts. Please try again later." },
         429,
@@ -1417,7 +1457,7 @@ export async function POST(
     return jsonResponse({ success: true, message: "Email address verified successfully" }, 200, startMs, path);
   }
 
-  // 4c. Auth: Resend Verification Email (60-second cooldown)
+  // 4c. Auth: Resend Verification Email (60-second cooldown + persistent rate limit)
   if (path === "auth/resend-verification") {
     const auth = await authenticateRequestAsync(request, dbGate.usePg);
     const targetEmail = auth.user?.email || body.email;
@@ -1425,8 +1465,13 @@ export async function POST(
       return jsonResponse({ message: "Email or authentication required" }, 400, startMs, path);
     }
     if (dbGate.usePg) {
+      const ipOk = await checkPgRateLimit(`resend:ip:${clientIp}`, 15, 15 * 60 * 1000);
+      const acctOk = await checkPgRateLimit(`resend:acct:${hashRecipientEmail(String(targetEmail))}`, 5, 15 * 60 * 1000);
+      if (!ipOk || !acctOk) {
+        return jsonResponse({ message: "Too many verification email requests. Please try again later." }, 429, startMs, path);
+      }
       const res = await pgResendVerification(String(targetEmail));
-      return jsonResponse({ success: res.status === 200, message: res.message, ...(res.data ? { data: res.data } : {}) }, res.status, startMs, path);
+      return jsonResponse({ success: res.status === 200, message: res.message, ...("data" in res && res.data ? { data: res.data } : {}) }, res.status, startMs, path);
     }
     const user = serverStore.users.find(
       (u) => u.email.toLowerCase() === String(targetEmail).toLowerCase()
@@ -1476,12 +1521,16 @@ export async function POST(
 
   // 5. Auth: Forgot Password
   if (path === "auth/forgot-password") {
-    if (!checkAuthRateLimit(request)) {
-      return jsonResponse({ message: "Too many reset requests. Please try again later." }, 429, startMs, path);
-    }
     const { email } = body;
     if (!email) {
       return jsonResponse({ message: "Email is required" }, 400, startMs, path);
+    }
+    const allowed = dbGate.usePg
+      ? (await checkPgRateLimit(`forgot:ip:${clientIp}`, 15, 15 * 60 * 1000)) &&
+        (await checkPgRateLimit(`forgot:acct:${hashRecipientEmail(String(email))}`, 5, 15 * 60 * 1000))
+      : checkAuthRateLimit(request);
+    if (!allowed) {
+      return jsonResponse({ message: "Too many reset requests. Please try again later." }, 429, startMs, path);
     }
     if (dbGate.usePg) {
       const res = await pgForgotPassword(String(email));
@@ -1510,6 +1559,12 @@ export async function POST(
 
   // 6. Auth: Reset Password
   if (path === "auth/reset-password") {
+    const allowed = dbGate.usePg
+      ? await checkPgRateLimit(`reset:ip:${clientIp}`, 15, 15 * 60 * 1000)
+      : checkAuthRateLimit(request);
+    if (!allowed) {
+      return jsonResponse({ message: "Too many password reset attempts. Please try again later." }, 429, startMs, path);
+    }
     const { token, newPassword } = body;
     if (!token || !newPassword || String(newPassword).length < 8) {
       return jsonResponse(

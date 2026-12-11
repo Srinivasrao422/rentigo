@@ -39,6 +39,9 @@ function VerifyEmailContent() {
 
   useEffect(() => {
     if (urlToken) {
+      if (typeof window !== "undefined") {
+        window.history.replaceState({}, "", "/verify-email");
+      }
       verify(urlToken);
     }
   }, [urlToken]);

@@ -11,7 +11,7 @@ import {
   encryptMfaSecret,
   decryptMfaSecret,
 } from "./totp";
-import { sendVerificationEmail, sendPasswordResetEmail } from "./emailService";
+import { sendVerificationEmail, sendPasswordResetEmail, buildSafeActionUrl } from "./emailService";
 
 export function sanitizePgUser(user: any) {
   if (!user) return null;
@@ -32,7 +32,7 @@ export async function pgRegister(body: any, request: NextRequest) {
   const prisma = getPrismaClient()!;
   const email = String(body.email || "").trim().toLowerCase();
   const password = String(body.password || "");
-  if (!email || password.length < 8) {
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8) {
     return { status: 400, message: "Valid email and password (minimum 8 characters) are required" };
   }
 
@@ -42,7 +42,8 @@ export async function pgRegister(body: any, request: NextRequest) {
   }
 
   const safeRole = body.role === "AGENCY_OWNER" ? "AGENCY_OWNER" : "CUSTOMER";
-  const rawVerifyToken = crypto.randomBytes(24).toString("hex");
+  const rawVerifyToken = crypto.randomBytes(32).toString("hex");
+  const verifyHours = Number(process.env.EMAIL_VERIFY_TTL_HOURS || 24);
 
   const created = await prisma.$transaction(async (tx) => {
     const user = await tx.user.create({
@@ -56,7 +57,7 @@ export async function pgRegister(body: any, request: NextRequest) {
         isActive: true,
         emailVerified: false,
         emailVerifyTokenHash: hashTokenSha256(rawVerifyToken),
-        emailVerifyExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        emailVerifyExpiresAt: new Date(Date.now() + verifyHours * 60 * 60 * 1000),
         emailVerifyResentAt: new Date(),
         mfaEnabled: false,
         mfaRecoveryCodes: [],
@@ -116,11 +117,12 @@ export async function pgRegister(body: any, request: NextRequest) {
     return { user, accessToken, refreshToken };
   });
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
-  const emailDelivery = await sendVerificationEmail(
-    created.user.email,
-    `${appUrl}/verify-email?token=${rawVerifyToken}`
-  );
+  const verifyUrl = buildSafeActionUrl("/verify-email", rawVerifyToken);
+  const emailDelivery = await sendVerificationEmail(created.user.email, verifyUrl, {
+    firstName: created.user.firstName,
+    userId: created.user.id,
+    expiresHours: verifyHours,
+  });
 
   return {
     status: 201,
@@ -130,9 +132,9 @@ export async function pgRegister(body: any, request: NextRequest) {
       refreshToken: created.refreshToken,
       emailDelivery,
     },
-    message: emailDelivery.delivered
+    message: emailDelivery.accepted
       ? "Registration successful. Please check your email to verify your account."
-      : "Registration successful. Email verification is pending (email provider not configured).",
+      : "Registration successful. Email verification is pending (email provider not configured or unavailable).",
   };
 }
 
@@ -278,18 +280,17 @@ export async function pgLogout(userId: string, sid?: string) {
 
 export async function pgVerifyEmail(token: string) {
   const prisma = getPrismaClient()!;
-  const tokenHash = hashTokenSha256(token);
-  const user = await prisma.user.findFirst({
+  const cleanToken = String(token || "").trim();
+  if (!cleanToken) {
+    return { status: 400, message: "Invalid or expired email verification token" };
+  }
+  const tokenHash = hashTokenSha256(cleanToken);
+  const res = await prisma.user.updateMany({
     where: {
       emailVerifyTokenHash: tokenHash,
       emailVerifyExpiresAt: { gt: new Date() },
+      emailVerified: false,
     },
-  });
-  if (!user) {
-    return { status: 400, message: "Invalid or expired email verification token" };
-  }
-  await prisma.user.update({
-    where: { id: user.id },
     data: {
       emailVerified: true,
       emailVerifiedAt: new Date(),
@@ -297,89 +298,141 @@ export async function pgVerifyEmail(token: string) {
       emailVerifyExpiresAt: null,
     },
   });
+  if (res.count !== 1) {
+    return { status: 400, message: "Invalid or expired email verification token" };
+  }
   return { status: 200, message: "Email address verified successfully" };
 }
 
 export async function pgResendVerification(email: string) {
   const prisma = getPrismaClient()!;
-  const user = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
-  if (!user) {
-    return { status: 200, message: "If an account exists, a verification email has been sent." };
-  }
-  if (user.emailVerified) {
-    return { status: 400, message: "Email address is already verified" };
-  }
-  if (user.emailVerifyResentAt && Date.now() - user.emailVerifyResentAt.getTime() < 60 * 1000) {
-    const waitSec = Math.ceil((60 * 1000 - (Date.now() - user.emailVerifyResentAt.getTime())) / 1000);
-    return { status: 429, message: `Please wait ${waitSec} seconds before requesting another verification email.` };
+  const normalized = String(email || "").trim().toLowerCase();
+  const genericResponse = {
+    status: 200,
+    message: "If an unverified account exists for that email, a verification email has been sent.",
+  };
+
+  if (!normalized) return genericResponse;
+  const user = await prisma.user.findUnique({ where: { email: normalized } });
+  if (!user || user.emailVerified) {
+    return genericResponse;
   }
 
-  const rawVerifyToken = crypto.randomBytes(24).toString("hex");
-  await prisma.user.update({
-    where: { id: user.id },
+  const now = new Date();
+  const cooldownCutoff = new Date(now.getTime() - 60 * 1000);
+  const rawVerifyToken = crypto.randomBytes(32).toString("hex");
+  const verifyHours = Number(process.env.EMAIL_VERIFY_TTL_HOURS || 24);
+
+  const rotated = await prisma.user.updateMany({
+    where: {
+      id: user.id,
+      emailVerified: false,
+      OR: [{ emailVerifyResentAt: null }, { emailVerifyResentAt: { lt: cooldownCutoff } }],
+    },
     data: {
       emailVerifyTokenHash: hashTokenSha256(rawVerifyToken),
-      emailVerifyExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-      emailVerifyResentAt: new Date(),
+      emailVerifyExpiresAt: new Date(now.getTime() + verifyHours * 60 * 60 * 1000),
+      emailVerifyResentAt: now,
     },
   });
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
-  const emailDelivery = await sendVerificationEmail(user.email, `${appUrl}/verify-email?token=${rawVerifyToken}`);
+  if (rotated.count !== 1) {
+    const waitSec = user.emailVerifyResentAt
+      ? Math.max(1, Math.ceil((60 * 1000 - (now.getTime() - user.emailVerifyResentAt.getTime())) / 1000))
+      : 60;
+    return { status: 429, message: `Please wait ${waitSec} seconds before requesting another verification email.` };
+  }
+
+  const verifyUrl = buildSafeActionUrl("/verify-email", rawVerifyToken);
+  const emailDelivery = await sendVerificationEmail(user.email, verifyUrl, {
+    firstName: user.firstName,
+    userId: user.id,
+    expiresHours: verifyHours,
+  });
   return {
     status: 200,
-    message: emailDelivery.delivered
-      ? "Verification email sent."
-      : "Verification token rotated, but email provider is not configured.",
+    message: emailDelivery.accepted
+      ? "If an unverified account exists for that email, a verification email has been sent."
+      : "Verification token rotated, but email provider could not accept the message.",
     data: { emailDelivery },
   };
 }
 
 export async function pgForgotPassword(email: string) {
   const prisma = getPrismaClient()!;
-  const user = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
-  if (user) {
-    const rawToken = crypto.randomBytes(20).toString("hex");
+  const normalized = String(email || "").trim().toLowerCase();
+  const user = normalized ? await prisma.user.findUnique({ where: { email: normalized } }) : null;
+  let emailDelivery: any = undefined;
+  if (user && user.isActive) {
+    const rawToken = crypto.randomBytes(32).toString("hex");
+    const resetMinutes = Number(process.env.PASSWORD_RESET_TTL_MINUTES || 30);
     await prisma.user.update({
       where: { id: user.id },
       data: {
         passwordResetTokenHash: hashTokenSha256(rawToken),
-        passwordResetExpiresAt: new Date(Date.now() + 15 * 60 * 1000),
+        passwordResetExpiresAt: new Date(Date.now() + resetMinutes * 60 * 1000),
       },
     });
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
-    await sendPasswordResetEmail(user.email, `${appUrl}/login?resetToken=${rawToken}`);
+    const resetUrl = buildSafeActionUrl("/reset-password", rawToken);
+    emailDelivery = await sendPasswordResetEmail(user.email, resetUrl, {
+      firstName: user.firstName,
+      userId: user.id,
+      expiresMinutes: resetMinutes,
+    });
   }
-  return { status: 200, message: "If an account exists for that email, a password reset link has been issued." };
+  return {
+    status: 200,
+    message: "If an account exists for that email, a password reset link has been issued.",
+    ...(emailDelivery ? { data: { emailDelivery } } : {}),
+  };
 }
 
 export async function pgResetPassword(token: string, newPassword: string) {
   const prisma = getPrismaClient()!;
-  const user = await prisma.user.findFirst({
-    where: {
-      passwordResetTokenHash: hashTokenSha256(token),
-      passwordResetExpiresAt: { gt: new Date() },
-    },
-  });
-  if (!user) {
+  const cleanToken = String(token || "").trim();
+  if (!cleanToken) {
     return { status: 400, message: "Invalid or expired password reset token" };
   }
-  await prisma.$transaction([
-    prisma.user.update({
-      where: { id: user.id },
+  if (!newPassword || newPassword.length < 8) {
+    return { status: 400, message: "New password must be at least 8 characters" };
+  }
+
+  const tokenHash = hashTokenSha256(cleanToken);
+  return prisma.$transaction(async (tx) => {
+    const user = await tx.user.findFirst({
+      where: {
+        passwordResetTokenHash: tokenHash,
+        passwordResetExpiresAt: { gt: new Date() },
+      },
+      select: { id: true },
+    });
+    if (!user) {
+      return { status: 400, message: "Invalid or expired password reset token" };
+    }
+
+    const consumed = await tx.user.updateMany({
+      where: {
+        id: user.id,
+        passwordResetTokenHash: tokenHash,
+        passwordResetExpiresAt: { gt: new Date() },
+      },
       data: {
         password: hashPasswordSync(newPassword),
         refreshToken: null,
         passwordResetTokenHash: null,
         passwordResetExpiresAt: null,
       },
-    }),
-    prisma.userSession.updateMany({
+    });
+    if (consumed.count !== 1) {
+      return { status: 400, message: "Invalid or expired password reset token" };
+    }
+
+    await tx.userSession.updateMany({
       where: { userId: user.id, revokedAt: null },
       data: { revokedAt: new Date() },
-    }),
-  ]);
-  return { status: 200, message: "Password reset successfully. Please sign in." };
+    });
+    return { status: 200, message: "Password reset successfully. Please sign in." };
+  });
 }
 
 export async function pgMfaSetup(userId: string, email: string) {
@@ -527,4 +580,38 @@ export async function pgUpdateProfile(userId: string, body: any) {
     include: { agency: true },
   });
   return sanitizePgUser(updated);
+}
+
+/**
+ * Persistent PostgreSQL-backed rate limiter (shared across serverless instances).
+ */
+export async function checkPgRateLimit(
+  key: string,
+  maxRequests: number,
+  windowMs: number
+): Promise<boolean> {
+  const prisma = getPrismaClient();
+  if (!prisma) return false;
+  const now = new Date();
+  const nextReset = new Date(now.getTime() + windowMs);
+
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.rateLimitBucket.findUnique({ where: { key } });
+    if (!existing || existing.resetAt <= now) {
+      await tx.rateLimitBucket.upsert({
+        where: { key },
+        create: { key, count: 1, resetAt: nextReset },
+        update: { count: 1, resetAt: nextReset },
+      });
+      return true;
+    }
+    if (existing.count >= maxRequests) {
+      return false;
+    }
+    await tx.rateLimitBucket.update({
+      where: { key },
+      data: { count: { increment: 1 } },
+    });
+    return true;
+  });
 }
