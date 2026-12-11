@@ -11,13 +11,12 @@
 
 ---
 
-## 🔑 Pre-Configured Demo Accounts (1-Click Switcher Available in UI)
+## 🔐 Role-Based Access & Security
 
-| Role | Email | Password | Persona | Capabilities |
-|------|-------|----------|---------|--------------|
-| **Admin** | `admin@rentigo.com` | `Admin@SecurePass2026!` | Sarah Jenkins | Vehicle listing approvals, global analytics, conflict metrics, user & agency management |
-| **Agency Owner** | `owner@apexrentals.com` | `Agency@SecurePass2026!` | Marcus Vance | Fleet CRUD, schedule maintenance downtime, approve/reject bookings, track utilization & revenue |
-| **Customer** | `alex.rider@example.com` | `Customer@SecurePass2026!` | Alex Rider | Search & filter fleet, live tiered price quotes, reserve vehicle, view bookings, review completed rentals |
+RentiGo enforces server-verified Role-Based Access Control (RBAC) across three roles:
+- **Customer**: Browse fleet, request bookings, complete payments/KYC, view booking history, submit verified reviews.
+- **Agency Owner**: Manage fleet inventory, pricing, maintenance downtime, booking approvals, handovers, and return inspections.
+- **Admin**: Approve/reject agencies and vehicle listings, monitor real system health and analytics, mediate disputes, and review audit logs.
 
 ---
 
@@ -186,9 +185,9 @@ CLOUDINARY_CLOUD_NAME=""
 CLOUDINARY_API_KEY=""
 CLOUDINARY_API_SECRET=""
 
-# Admin Initial Credentials
-ADMIN_EMAIL="admin@rentigo.com"
-ADMIN_PASSWORD="Admin@SecurePass2026!"
+# Admin Initial Credentials (set securely in your environment)
+ADMIN_EMAIL="admin@yourdomain.com"
+ADMIN_PASSWORD="<set-strong-admin-password>"
 ```
 
 ### Frontend (`rentigo/frontend/.env.local`)

@@ -12,7 +12,6 @@ interface AuthState {
   register: (payload: any) => Promise<User>;
   logout: () => Promise<void>;
   initializeAuth: () => void;
-  quickDemoLogin: (role: UserRole) => Promise<User>;
 }
 
 export const useAuthStore = create<AuthState>((set, get) => ({
@@ -131,24 +130,5 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
       set({ user: null, accessToken: null, error: null });
     }
-  },
-
-  quickDemoLogin: async (role: UserRole) => {
-    if (process.env.NODE_ENV === "production") {
-      throw new Error("Demo personas are disabled in production.");
-    }
-
-    let email = "customer@example.com";
-    let pass = "Customer@SecurePass2026!";
-
-    if (role === "AGENCY_OWNER") {
-      email = "owner@cityridemotors.com";
-      pass = "Agency@SecurePass2026!";
-    } else if (role === "ADMIN") {
-      email = "admin@rentigo.com";
-      pass = "Admin@SecurePass2026!";
-    }
-
-    return get().login(email, pass);
   },
 }));
