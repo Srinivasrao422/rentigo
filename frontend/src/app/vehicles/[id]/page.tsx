@@ -35,7 +35,12 @@ export default function VehicleDetailPage() {
 function VehicleDetails() {
   const params = useParams();
   const searchParams = useSearchParams();
-  const range = rentalRange(searchParams.get("startDate") || "", searchParams.get("endDate") || "");
+  const range = rentalRange(
+    searchParams.get("startDate") || "",
+    searchParams.get("endDate") || "",
+    searchParams.get("startTime") || "10:00",
+    searchParams.get("endTime") || "10:00"
+  );
   const catalog = searchParams.get("catalog");
   const backQuery = new URLSearchParams(catalog || (range ? new URLSearchParams(range) : undefined));
   const catalogHref = backQuery.size ? `/vehicles?${backQuery.toString()}` : "/vehicles";
@@ -301,6 +306,71 @@ function VehicleDetails() {
               </div>
             </div>
           )}
+
+          {/* 14-Day Availability Calendar */}
+          <div className="rounded-2xl border border-gray-200/80 bg-white p-6 shadow-sm dark:border-gray-800 dark:bg-gray-900">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <h3 className="text-sm font-bold uppercase tracking-wider text-gray-500">
+                Availability Calendar (Next 14 Days)
+              </h3>
+              <div className="flex items-center gap-3 text-[11px] text-gray-500">
+                <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-emerald-500 inline-block" /> Available</span>
+                <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-red-500 inline-block" /> Booked</span>
+                <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-amber-500 inline-block" /> Service</span>
+              </div>
+            </div>
+            <div className="grid grid-cols-7 gap-1.5">
+              {Array.from({ length: 14 }).map((_, idx) => {
+                const d = new Date();
+                d.setDate(d.getDate() + idx);
+                const label = d.toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+                const booked = ((vehicle as any).bookedRanges || []).some((r: any) => {
+                  const s = new Date(r.startDate);
+                  const e = new Date(r.endDate);
+                  return d >= new Date(s.toDateString()) && d <= new Date(e.toDateString());
+                });
+                const maint = ((vehicle as any).maintenanceRanges || []).some((m: any) => {
+                  const s = new Date(m.startDate);
+                  const e = new Date(m.endDate);
+                  return d >= new Date(s.toDateString()) && d <= new Date(e.toDateString());
+                });
+                const cls = maint
+                  ? "bg-amber-50 border-amber-300 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                  : booked
+                  ? "bg-red-50 border-red-200 text-red-700 dark:bg-red-950/50 dark:text-red-300"
+                  : "bg-emerald-50/70 border-emerald-200 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300";
+                return (
+                  <div key={idx} className={`rounded-lg border p-2 text-center ${cls}`}>
+                    <div className="text-[10px] font-bold">{label}</div>
+                    <div className="text-[9px] font-semibold mt-0.5">
+                      {maint ? "Service" : booked ? "Booked" : "Free"}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Rental Eligibility, Deposit & Cancellation Policy */}
+          <div className="rounded-2xl border border-gray-200/80 bg-white p-6 shadow-sm dark:border-gray-800 dark:bg-gray-900 space-y-4">
+            <h3 className="text-sm font-bold uppercase tracking-wider text-gray-500">
+              Rental Terms, Eligibility &amp; Cancellation Policy
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs text-gray-600 dark:text-gray-300">
+              <div className="rounded-xl bg-gray-50 p-3.5 dark:bg-gray-800/50">
+                <div className="font-bold text-gray-900 dark:text-white mb-1">Driver Eligibility</div>
+                <p>Minimum age 21+. Valid Indian Driving Licence ({vehicle.type === "FOUR_WHEELER" ? "LMV" : "MCWG/MCWOG"}) and original government photo ID required at pickup.</p>
+              </div>
+              <div className="rounded-xl bg-gray-50 p-3.5 dark:bg-gray-800/50">
+                <div className="font-bold text-gray-900 dark:text-white mb-1">Security Deposit</div>
+                <p>Refundable deposit of <strong>{formatCurrency(Number(vehicle.pricing?.securityDeposit || 0))}</strong> is reconciled after return inspection for fuel, late fees, or damage.</p>
+              </div>
+              <div className="rounded-xl bg-gray-50 p-3.5 dark:bg-gray-800/50">
+                <div className="font-bold text-gray-900 dark:text-white mb-1">Cancellation Policy</div>
+                <p>Pending and approved bookings can be cancelled prior to handover from your My Bookings dashboard. Late returns incur {formatCurrency(Number(vehicle.pricing?.lateFeePerHour || 250))}/hr.</p>
+              </div>
+            </div>
+          </div>
 
           {/* Customer Reviews Section */}
           <div className="rounded-2xl border border-gray-200/80 bg-white p-6 shadow-sm dark:border-gray-800 dark:bg-gray-900">

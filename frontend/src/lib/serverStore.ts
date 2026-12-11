@@ -1126,6 +1126,7 @@ class MemoryStore {
   public recentLatenciesMs: number[] = [];
   public recentErrors: Array<{ timestamp: string; path: string; message: string }> = [];
   public activeBookingLocks: Set<string> = new Set();
+  public savedVehiclesByUser: Record<string, string[]> = {};
 }
 
 declare global {

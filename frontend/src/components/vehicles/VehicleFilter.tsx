@@ -9,6 +9,7 @@ interface FilterState {
   category: string;
   fuelType: string;
   transmission: string;
+  seatingCapacity: string;
   city: string;
   minPrice: string;
   maxPrice: string;
@@ -89,7 +90,7 @@ export default function VehicleFilter({
       </div>
 
       {/* Dropdown Filters Grid */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 border-t border-gray-100 dark:border-gray-800 pt-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8 border-t border-gray-100 dark:border-gray-800 pt-4">
         {/* City */}
         <div>
           <label htmlFor="fleet-city" className="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-1">
@@ -108,6 +109,27 @@ export default function VehicleFilter({
             <option value="Hyderabad">Hyderabad, TS</option>
             <option value="Pune">Pune, MH</option>
             <option value="Jaipur">Jaipur, RJ</option>
+          </select>
+        </div>
+
+        {/* Category */}
+        <div>
+          <label htmlFor="fleet-category" className="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-1">
+            Category
+          </label>
+          <select id="fleet-category"
+            value={filters.category}
+            onChange={(e) => onChange({ category: e.target.value })}
+            className="w-full rounded-lg border border-gray-200 bg-white py-2 px-2.5 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-200"
+          >
+            <option value="">All Categories</option>
+            <option value="SUV">SUV</option>
+            <option value="SEDAN">Sedan</option>
+            <option value="HATCHBACK">Hatchback</option>
+            <option value="LUXURY">Luxury</option>
+            <option value="SCOOTER">Scooter</option>
+            <option value="CRUISER">Cruiser Bike</option>
+            <option value="SPORTS_BIKE">Sports Bike</option>
           </select>
         </div>
 
@@ -142,6 +164,24 @@ export default function VehicleFilter({
             <option value="">Any</option>
             <option value="AUTOMATIC">Automatic</option>
             <option value="MANUAL">Manual</option>
+          </select>
+        </div>
+
+        {/* Seating */}
+        <div>
+          <label htmlFor="fleet-seats" className="block text-[11px] font-semibold text-gray-500 uppercase tracking-wider mb-1">
+            Seats
+          </label>
+          <select id="fleet-seats"
+            value={filters.seatingCapacity}
+            onChange={(e) => onChange({ seatingCapacity: e.target.value })}
+            className="w-full rounded-lg border border-gray-200 bg-white py-2 px-2.5 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-200"
+          >
+            <option value="">Any Seats</option>
+            <option value="2">2+ Seats</option>
+            <option value="4">4+ Seats</option>
+            <option value="5">5+ Seats</option>
+            <option value="7">7+ Seats</option>
           </select>
         </div>
 
@@ -183,9 +223,11 @@ export default function VehicleFilter({
             onChange={(e) => onChange({ sortBy: e.target.value })}
             className="w-full rounded-lg border border-gray-200 bg-white py-2 px-2.5 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-200"
           >
-            <option value="newest">Newest First</option>
+            <option value="newest">Newest Vehicles</option>
             <option value="price_low">Price: Low to High</option>
             <option value="price_high">Price: High to Low</option>
+            <option value="rating">Highest Rated</option>
+            <option value="popular">Most Popular</option>
           </select>
         </div>
       </div>

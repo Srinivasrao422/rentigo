@@ -7,16 +7,20 @@ import React, { useState, useEffect, Suspense } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { Vehicle } from "../../types";
 import { apiRequest } from "../../lib/api";
+import { useAuthStore } from "../../store/authStore";
 import VehicleCard from "../../components/vehicles/VehicleCard";
 import VehicleFilter from "../../components/vehicles/VehicleFilter";
 import { Car, AlertCircle } from "lucide-react";
 import { Button } from "../../components/ui/Button";
+import { toast } from "sonner";
 
 function VehiclesContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
+  const { user } = useAuthStore();
 
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
+  const [savedIds, setSavedIds] = useState<string[]>([]);
   const [totalCount, setTotalCount] = useState<number>(0);
   const [isLoading, setIsLoading] = useState(true);
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -29,19 +33,76 @@ function VehiclesContent() {
     category: searchParams.get("category") || "",
     fuelType: searchParams.get("fuelType") || "",
     transmission: searchParams.get("transmission") || "",
+    seatingCapacity: searchParams.get("seatingCapacity") || "",
     city: searchParams.get("city") || "",
     minPrice: searchParams.get("minPrice") || "",
     maxPrice: searchParams.get("maxPrice") || "",
     sortBy: searchParams.get("sortBy") || "newest",
   });
+  const [debouncedSearch, setDebouncedSearch] = useState(filters.search);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(filters.search), 300);
+    return () => clearTimeout(timer);
+  }, [filters.search]);
+
+  useEffect(() => {
+    if (!user) {
+      setSavedIds([]);
+      return;
+    }
+    apiRequest<Vehicle[]>("/customer/saved-vehicles", { requiresAuth: true })
+      .then((list) => setSavedIds(Array.isArray(list) ? list.map((v) => v.id) : []))
+      .catch(() => {});
+  }, [user]);
+
+  const handleToggleSave = async (vehicleId: string) => {
+    if (!user) {
+      toast.info("Please sign in to save vehicles to your shortlist.");
+      router.push("/login");
+      return;
+    }
+    const alreadySaved = savedIds.includes(vehicleId);
+    try {
+      if (alreadySaved) {
+        await apiRequest(`/customer/saved-vehicles/${vehicleId}`, { method: "DELETE", requiresAuth: true });
+        setSavedIds((prev) => prev.filter((id) => id !== vehicleId));
+        toast.success("Removed from saved vehicles");
+      } else {
+        await apiRequest(`/customer/saved-vehicles/${vehicleId}`, { method: "POST", requiresAuth: true });
+        setSavedIds((prev) => [vehicleId, ...prev]);
+        toast.success("Vehicle saved to your shortlist");
+      }
+    } catch (err: any) {
+      toast.error(err.message || "Failed to update saved vehicles");
+    }
+  };
 
   const [requestFailed, setRequestFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const startDate = searchParams.get("startDate") || "";
   const endDate = searchParams.get("endDate") || "";
-  const range = rentalRange(startDate, endDate);
+  const startTime = searchParams.get("startTime") || "10:00";
+  const endTime = searchParams.get("endTime") || "10:00";
+  const branch = searchParams.get("branch") || "";
+  const returnCity = searchParams.get("returnCity") || "";
+  const range = rentalRange(startDate, endDate, startTime, endTime);
   const dateQuery = range ? new URLSearchParams(range).toString() : "";
+
+  const totalDays = range
+    ? Math.max(
+        1,
+        Math.ceil(
+          (new Date(rentalDateTime(range.endDate, range.endTime)).getTime() -
+            new Date(rentalDateTime(range.startDate, range.startTime)).getTime()) /
+            (1000 * 60 * 60 * 24)
+        )
+      )
+    : undefined;
+
   const catalogParams = new URLSearchParams(dateQuery);
+  if (branch) catalogParams.set("branch", branch);
+  if (returnCity) catalogParams.set("returnCity", returnCity);
   for (const [name, value] of Object.entries(filters)) {
     if (value && !(name === "sortBy" && value === "newest")) catalogParams.set(name, value);
   }
@@ -56,11 +117,12 @@ function VehiclesContent() {
     query.set("page", currentPage.toString());
     query.set("limit", pageSize.toString());
 
-    if (filters.search) query.set("search", filters.search);
+    if (debouncedSearch) query.set("search", debouncedSearch);
     if (filters.type) query.set("type", filters.type);
     if (filters.category) query.set("category", filters.category);
     if (filters.fuelType) query.set("fuelType", filters.fuelType);
     if (filters.transmission) query.set("transmission", filters.transmission);
+    if (filters.seatingCapacity) query.set("seatingCapacity", filters.seatingCapacity);
     if (filters.city) query.set("city", filters.city);
     if (filters.minPrice) query.set("minPrice", filters.minPrice);
     if (filters.maxPrice) query.set("maxPrice", filters.maxPrice);
@@ -71,14 +133,18 @@ function VehiclesContent() {
     } else if (filters.sortBy === "price_high") {
       query.set("sortBy", "dailyRate");
       query.set("sortOrder", "desc");
+    } else if (filters.sortBy === "rating") {
+      query.set("sortBy", "rating");
+    } else if (filters.sortBy === "popular") {
+      query.set("sortBy", "popular");
     } else {
       query.set("sortBy", "createdAt");
       query.set("sortOrder", "desc");
     }
 
-    if (dateQuery) {
-      query.set("startDate", rentalDateTime(startDate));
-      query.set("endDate", rentalDateTime(endDate));
+    if (range) {
+      query.set("startDate", rentalDateTime(range.startDate, range.startTime));
+      query.set("endDate", rentalDateTime(range.endDate, range.endTime));
     }
 
     apiRequest<any>(`/vehicles?${query.toString()}`, {
@@ -103,7 +169,21 @@ function VehiclesContent() {
       });
 
     return () => controller.abort();
-  }, [filters, dateQuery, startDate, endDate, attempt, currentPage]);
+  }, [
+    debouncedSearch,
+    filters.type,
+    filters.category,
+    filters.fuelType,
+    filters.transmission,
+    filters.seatingCapacity,
+    filters.city,
+    filters.minPrice,
+    filters.maxPrice,
+    filters.sortBy,
+    dateQuery,
+    attempt,
+    currentPage,
+  ]);
 
   const handleFilterChange = (updated: Partial<typeof filters>) => {
     setCurrentPage(1);
@@ -118,6 +198,7 @@ function VehiclesContent() {
       category: "",
       fuelType: "",
       transmission: "",
+      seatingCapacity: "",
       city: "",
       minPrice: "",
       maxPrice: "",
@@ -138,8 +219,13 @@ function VehiclesContent() {
       </div>
 
       {range && (
-        <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
-          <p>Pickup <time dateTime={startDate}>{startDate}</time> ? Return <time dateTime={endDate}>{endDate}</time></p>
+        <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-blue-100 bg-blue-50/70 px-4 py-2.5 text-sm dark:border-blue-900/40 dark:bg-blue-950/30">
+          <p>
+            Pickup <time dateTime={range.startDate}>{range.startDate}</time> ({range.startTime}) &rarr; Return{" "}
+            <time dateTime={range.endDate}>{range.endDate}</time> ({range.endTime})
+            {branch ? ` • Branch: ${branch}` : ""}
+            {returnCity && returnCity !== filters.city ? ` • Return city: ${returnCity}` : ""}
+          </p>
           <Link className="font-semibold text-blue-700 underline dark:text-blue-300" href={`/?${catalogReturn}`}>
             Change rental dates
           </Link>
@@ -196,7 +282,15 @@ function VehiclesContent() {
           <div className="space-y-6">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
               {vehicles.map((v) => (
-                <VehicleCard key={v.id} vehicle={v} dateQuery={dateQuery} catalogQuery={catalogReturn} />
+                <VehicleCard
+                  key={v.id}
+                  vehicle={v}
+                  dateQuery={dateQuery}
+                  catalogQuery={catalogReturn}
+                  totalDays={totalDays}
+                  isSaved={savedIds.includes(v.id)}
+                  onToggleSave={handleToggleSave}
+                />
               ))}
             </div>
 

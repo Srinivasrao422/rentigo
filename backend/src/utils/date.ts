@@ -105,16 +105,16 @@ export const calculateBestPrice = (
 
   // Determine primary duration type and label
   let durationType: DurationType = "DAILY";
-  let rateLabel = `$${daily}/day`;
+  let rateLabel = `₹${daily}/day`;
   let applicableRate = daily;
 
   if (totalDays >= 30) {
     durationType = "MONTHLY";
-    rateLabel = `$${monthly}/month (${months > 0 ? `${months}mo ` : ""}${weeksAfterMonths > 0 ? `${weeksAfterMonths}w ` : ""}${daysAfterWeeks > 0 ? `${daysAfterWeeks}d` : ""})`;
+    rateLabel = `₹${monthly}/month (${months > 0 ? `${months}mo ` : ""}${weeksAfterMonths > 0 ? `${weeksAfterMonths}w ` : ""}${daysAfterWeeks > 0 ? `${daysAfterWeeks}d` : ""})`;
     applicableRate = monthly;
   } else if (totalDays >= 7) {
     durationType = "WEEKLY";
-    rateLabel = `$${weekly}/week (${totalWeeks}w ${remDays > 0 ? `${remDays}d` : ""})`;
+    rateLabel = `₹${weekly}/week (${totalWeeks}w ${remDays > 0 ? `${remDays}d` : ""})`;
     applicableRate = weekly;
   }
 

@@ -3,9 +3,10 @@
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Booking, BookingStatus } from "../../types";
+import { Booking, Vehicle } from "../../types";
 import { apiRequest } from "../../lib/api";
 import { useAuthStore } from "../../store/authStore";
+import VehicleCard from "../../components/vehicles/VehicleCard";
 import { formatCurrency, formatDate, getStatusBadge } from "../../lib/utils";
 import { Button } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
@@ -36,8 +37,16 @@ export default function CustomerBookingsPage() {
   const { user, isInitialized } = useAuthStore();
 
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [savedVehicles, setSavedVehicles] = useState<Vehicle[]>([]);
+  const [hubSection, setHubSection] = useState<"BOOKINGS" | "SAVED" | "NOTIFICATIONS" | "PROFILE">("BOOKINGS");
   const [activeTab, setActiveTab] = useState<string>("ALL");
   const [isLoading, setIsLoading] = useState(true);
+
+  // Profile form state
+  const [profileFirst, setProfileFirst] = useState("");
+  const [profileLast, setProfileLast] = useState("");
+  const [profilePhone, setProfilePhone] = useState("");
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
 
   // Review modal state
   const [reviewBooking, setReviewBooking] = useState<Booking | null>(null);
@@ -57,15 +66,20 @@ export default function CustomerBookingsPage() {
 
   const fetchBookings = () => {
     setIsLoading(true);
-    apiRequest<Booking[]>("/bookings/customer", { requiresAuth: true })
-      .then((data) => {
-        setBookings(Array.isArray(data) ? data : []);
-        setIsLoading(false);
-      })
-      .catch((err) => {
-        toast.error(err.message || "Failed to load bookings");
-        setIsLoading(false);
-      });
+    Promise.allSettled([
+      apiRequest<Booking[]>("/bookings/customer", { requiresAuth: true }),
+      apiRequest<Vehicle[]>("/customer/saved-vehicles", { requiresAuth: true }),
+    ]).then(([bkRes, savedRes]) => {
+      if (bkRes.status === "fulfilled") {
+        setBookings(Array.isArray(bkRes.value) ? bkRes.value : []);
+      } else {
+        toast.error(bkRes.reason?.message || "Failed to load bookings");
+      }
+      if (savedRes.status === "fulfilled") {
+        setSavedVehicles(Array.isArray(savedRes.value) ? savedRes.value : []);
+      }
+      setIsLoading(false);
+    });
   };
 
   useEffect(() => {
@@ -74,9 +88,47 @@ export default function CustomerBookingsPage() {
       return;
     }
     if (user) {
+      setProfileFirst(user.firstName || "");
+      setProfileLast(user.lastName || "");
+      setProfilePhone(user.phone || "");
       fetchBookings();
     }
   }, [user, isInitialized]);
+
+  const handleUnsaveVehicle = async (vehicleId: string) => {
+    try {
+      await apiRequest(`/customer/saved-vehicles/${vehicleId}`, { method: "DELETE", requiresAuth: true });
+      setSavedVehicles((prev) => prev.filter((v) => v.id !== vehicleId));
+      toast.success("Removed from saved vehicles");
+    } catch (err: any) {
+      toast.error(err.message || "Failed to remove saved vehicle");
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingProfile(true);
+    try {
+      const updated = await apiRequest("/auth/me", {
+        method: "PATCH",
+        requiresAuth: true,
+        body: JSON.stringify({
+          firstName: profileFirst,
+          lastName: profileLast,
+          phone: profilePhone,
+        }),
+      });
+      if (typeof window !== "undefined" && updated) {
+        localStorage.setItem("rentigo_user", JSON.stringify(updated));
+        useAuthStore.getState().initializeAuth();
+      }
+      toast.success("Profile updated successfully");
+    } catch (err: any) {
+      toast.error(err.message || "Failed to update profile");
+    } finally {
+      setIsSavingProfile(false);
+    }
+  };
 
   const handleCancelBooking = async () => {
     if (!cancelBookingId) return;
@@ -160,6 +212,147 @@ export default function CustomerBookingsPage() {
         </Link>
       </div>
 
+      {/* Customer Hub Section Switcher */}
+      <div className="flex flex-wrap gap-2 mb-6">
+        {[
+          { key: "BOOKINGS", label: `My Bookings (${bookings.length})` },
+          { key: "SAVED", label: `Saved Vehicles (${savedVehicles.length})` },
+          { key: "NOTIFICATIONS", label: "Notifications & Support" },
+          { key: "PROFILE", label: "Profile Settings" },
+        ].map((sec) => (
+          <button
+            key={sec.key}
+            type="button"
+            onClick={() => setHubSection(sec.key as any)}
+            className={`px-4 py-2 text-xs font-bold rounded-xl border transition-colors ${
+              hubSection === sec.key
+                ? "bg-gray-900 text-white border-gray-900 dark:bg-white dark:text-gray-950"
+                : "bg-white text-gray-700 border-gray-200 hover:bg-gray-50 dark:bg-gray-900 dark:text-gray-300 dark:border-gray-800"
+            }`}
+          >
+            {sec.label}
+          </button>
+        ))}
+      </div>
+
+      {hubSection === "SAVED" && (
+        <div className="mb-8">
+          {savedVehicles.length === 0 ? (
+            <div className="rounded-2xl border border-gray-200 bg-white p-12 text-center dark:border-gray-800 dark:bg-gray-900">
+              <h3 className="text-base font-bold text-gray-900 dark:text-white">No saved vehicles yet</h3>
+              <p className="text-xs text-gray-500 mt-1">Click the heart icon on any vehicle card to save it here for quick comparison.</p>
+              <Link href="/vehicles">
+                <Button variant="outline" className="mt-4 text-xs font-semibold">Browse Fleet</Button>
+              </Link>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+              {savedVehicles.map((sv) => (
+                <VehicleCard
+                  key={sv.id}
+                  vehicle={sv}
+                  isSaved={true}
+                  onToggleSave={handleUnsaveVehicle}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {hubSection === "NOTIFICATIONS" && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+          <div className="rounded-2xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-900 space-y-3">
+            <h2 className="text-base font-bold text-gray-900 dark:text-white">Booking Activity Notifications</h2>
+            {bookings.length === 0 ? (
+              <p className="text-xs text-gray-500">No booking notifications yet.</p>
+            ) : (
+              bookings.slice(0, 6).map((b) => (
+                <div key={b.id} className="rounded-xl bg-gray-50 p-3 text-xs dark:bg-gray-800/60">
+                  <div className="font-bold text-gray-900 dark:text-white">
+                    #{b.bookingNumber} — {b.vehicle?.brand} {b.vehicle?.model} ({b.status})
+                  </div>
+                  <div className="text-gray-500 mt-0.5">
+                    Payment: {b.paymentStatus}
+                    {b.returnInspection?.depositRefunded !== undefined
+                      ? ` • Deposit Refund Processed: ${formatCurrency(b.returnInspection.depositRefunded)}`
+                      : ""}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-900 space-y-3">
+            <h2 className="text-base font-bold text-gray-900 dark:text-white">Customer Support</h2>
+            <p className="text-xs text-gray-600 dark:text-gray-400">
+              Need help with a reservation, cancellation, or security deposit settlement? Contact RentiGo support with your booking number.
+            </p>
+            <div className="rounded-xl bg-blue-50/70 p-4 text-xs text-blue-900 dark:bg-blue-950/30 dark:text-blue-200 space-y-1">
+              <div><strong>Email:</strong> <a href="mailto:support@rentigo.in" className="underline">support@rentigo.in</a></div>
+              <div><strong>Support Hours:</strong> Mon–Sun, 08:00 – 22:00 IST</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {hubSection === "PROFILE" && (
+        <div className="max-w-lg rounded-2xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-900 mb-8">
+          <h2 className="text-base font-bold text-gray-900 dark:text-white mb-4">Account Profile</h2>
+          <form onSubmit={handleSaveProfile} className="space-y-4 text-xs">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="prof-first" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">First Name</label>
+                <input
+                  id="prof-first"
+                  type="text"
+                  required
+                  value={profileFirst}
+                  onChange={(e) => setProfileFirst(e.target.value)}
+                  className="w-full rounded-lg border border-gray-300 p-2.5 dark:bg-gray-800 dark:border-gray-700"
+                />
+              </div>
+              <div>
+                <label htmlFor="prof-last" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">Last Name</label>
+                <input
+                  id="prof-last"
+                  type="text"
+                  value={profileLast}
+                  onChange={(e) => setProfileLast(e.target.value)}
+                  className="w-full rounded-lg border border-gray-300 p-2.5 dark:bg-gray-800 dark:border-gray-700"
+                />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="prof-email" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">Email (read-only)</label>
+              <input
+                id="prof-email"
+                type="email"
+                disabled
+                value={user?.email || ""}
+                className="w-full rounded-lg border border-gray-200 bg-gray-100 p-2.5 text-gray-500 dark:bg-gray-800/50 dark:border-gray-700"
+              />
+            </div>
+            <div>
+              <label htmlFor="prof-phone" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">Phone Number</label>
+              <input
+                id="prof-phone"
+                type="tel"
+                value={profilePhone}
+                onChange={(e) => setProfilePhone(e.target.value)}
+                placeholder="+91 98765 43210"
+                className="w-full rounded-lg border border-gray-300 p-2.5 dark:bg-gray-800 dark:border-gray-700"
+              />
+            </div>
+            <Button type="submit" isLoading={isSavingProfile} className="font-bold">
+              Save Profile Changes
+            </Button>
+          </form>
+        </div>
+      )}
+
+      {hubSection === "BOOKINGS" && (
+        <>
       {/* Status Segment Tabs */}
       <div className="flex overflow-x-auto gap-2 pb-2 mb-6 border-b border-gray-200 dark:border-gray-800">
         {[
@@ -296,7 +489,10 @@ export default function CustomerBookingsPage() {
                         {formatCurrency(b.totalAmount)}
                       </div>
                       <div className="text-[10px] text-gray-400">
-                        Deposit: {formatCurrency(b.securityDeposit)}
+                        Deposit: {formatCurrency(b.securityDeposit)} • Pay: {b.paymentStatus}
+                        {b.returnInspection?.depositRefunded !== undefined
+                          ? ` • Refunded: ${formatCurrency(b.returnInspection.depositRefunded)}`
+                          : ""}
                       </div>
                     </div>
 
@@ -397,6 +593,8 @@ export default function CustomerBookingsPage() {
             );
           })}
         </div>
+      )}
+        </>
       )}
 
       {/* Cancellation Confirmation Dialog */}

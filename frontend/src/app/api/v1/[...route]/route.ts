@@ -521,6 +521,18 @@ export async function GET(
     const transmission = searchParams.get("transmission");
     if (transmission) list = list.filter((v) => v.transmission === transmission);
 
+    const seatingCapacity = searchParams.get("seatingCapacity");
+    if (seatingCapacity) {
+      const minSeats = parseInt(seatingCapacity, 10);
+      if (!Number.isNaN(minSeats)) list = list.filter((v) => v.seatingCapacity >= minSeats);
+    }
+
+    const minRating = searchParams.get("minRating");
+    if (minRating) {
+      const minR = parseFloat(minRating);
+      if (!Number.isNaN(minR)) list = list.filter((v) => (v as any).averageRating >= minR);
+    }
+
     const city = searchParams.get("city");
     if (city) {
       list = list.filter((v) => v.agency?.city.toLowerCase().includes(city.toLowerCase()));
@@ -562,11 +574,24 @@ export async function GET(
     const sortBy = searchParams.get("sortBy") || "createdAt";
     const sortOrder = searchParams.get("sortOrder") || "desc";
 
+    const bookingCountByVehicle = new Map<string, number>();
+    for (const b of serverStore.bookings) {
+      bookingCountByVehicle.set(b.vehicleId, (bookingCountByVehicle.get(b.vehicleId) || 0) + 1);
+    }
+
     list.sort((a, b) => {
       if (sortBy === "dailyRate") {
         return sortOrder === "asc"
           ? a.pricing.dailyRate - b.pricing.dailyRate
           : b.pricing.dailyRate - a.pricing.dailyRate;
+      }
+      if (sortBy === "rating") {
+        const ra = (a as any).averageRating || 0;
+        const rb = (b as any).averageRating || 0;
+        return rb - ra;
+      }
+      if (sortBy === "popular") {
+        return (bookingCountByVehicle.get(b.id) || 0) - (bookingCountByVehicle.get(a.id) || 0);
       }
       return sortOrder === "asc"
         ? new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
@@ -602,7 +627,29 @@ export async function GET(
     if (!vehicle) {
       return jsonResponse({ message: "Vehicle not found" }, 404, startMs, path);
     }
-    return jsonResponse({ success: true, data: vehicle }, 200, startMs, path);
+    expireStalePendingBookings();
+    const bookedRanges = serverStore.bookings
+      .filter((b) => b.vehicleId === id && ["PENDING", "APPROVED", "ACTIVE"].includes(b.status))
+      .map((b) => ({ startDate: b.startDate, endDate: b.endDate, status: b.status }));
+    const maintenanceRanges = serverStore.maintenanceBlocks
+      .filter((m) => m.vehicleId === id && ["SCHEDULED", "IN_PROGRESS"].includes(m.status))
+      .map((m) => ({ startDate: m.startDate, endDate: m.endDate, reason: m.reason }));
+
+    return jsonResponse(
+      { success: true, data: { ...vehicle, bookedRanges, maintenanceRanges } },
+      200,
+      startMs,
+      path
+    );
+  }
+
+  // 5b. Saved Vehicles: GET /customer/saved-vehicles
+  if (path === "customer/saved-vehicles") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const ids = serverStore.savedVehiclesByUser[auth.user!.id] || [];
+    const vehicles = serverStore.vehicles.filter((v) => ids.includes(v.id) && !v.isDeleted);
+    return jsonResponse({ success: true, data: vehicles }, 200, startMs, path);
   }
 
   // 6. Bookings: Customer (Authenticated, scoped to own bookings)
@@ -1367,6 +1414,20 @@ export async function POST(
     return jsonResponse({ success: true, data: newLog }, 201, startMs, path);
   }
 
+  // 13. Save Vehicle: POST /customer/saved-vehicles/:vehicleId
+  if (route[0] === "customer" && route[1] === "saved-vehicles" && route.length === 3) {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const vehicleId = route[2];
+    const vehicle = serverStore.vehicles.find((v) => v.id === vehicleId && !v.isDeleted);
+    if (!vehicle) return jsonResponse({ message: "Vehicle not found" }, 404, startMs, path);
+    const list = serverStore.savedVehiclesByUser[auth.user!.id] || [];
+    if (!list.includes(vehicleId)) {
+      serverStore.savedVehiclesByUser[auth.user!.id] = [vehicleId, ...list];
+    }
+    return jsonResponse({ success: true, data: serverStore.savedVehiclesByUser[auth.user!.id] }, 201, startMs, path);
+  }
+
   return jsonResponse({ message: `Route POST /api/v1/${path} not found` }, 404, startMs, path);
 }
 
@@ -1378,6 +1439,22 @@ export async function PATCH(
   const { route } = await params;
   const path = route.join("/");
   const body = await request.json().catch(() => ({}));
+
+  // 0. Update Own Profile: PATCH /auth/me
+  if (path === "auth/me") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    if (typeof body.firstName === "string" && body.firstName.trim()) {
+      auth.user!.firstName = body.firstName.trim();
+    }
+    if (typeof body.lastName === "string") {
+      auth.user!.lastName = body.lastName.trim();
+    }
+    if (body.phone !== undefined) {
+      auth.user!.phone = body.phone ? String(body.phone).trim() : null;
+    }
+    return jsonResponse({ success: true, message: "Profile updated", data: sanitizeUserPublic(auth.user!) }, 200, startMs, path);
+  }
 
   // 1. Handover Check-In: PATCH /bookings/:id/handover (Agency Owner of vehicle or Admin)
   if (route[0] === "bookings" && route[2] === "handover") {
@@ -1734,6 +1811,16 @@ export async function DELETE(
     });
 
     return jsonResponse({ success: true, message: "Maintenance block removed and vehicle restored to AVAILABLE" }, 200, startMs, path);
+  }
+
+  // 2. Unsave Vehicle: DELETE /customer/saved-vehicles/:vehicleId
+  if (route[0] === "customer" && route[1] === "saved-vehicles" && route.length === 3) {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const vehicleId = route[2];
+    const list = serverStore.savedVehiclesByUser[auth.user!.id] || [];
+    serverStore.savedVehiclesByUser[auth.user!.id] = list.filter((id) => id !== vehicleId);
+    return jsonResponse({ success: true, data: serverStore.savedVehiclesByUser[auth.user!.id] }, 200, startMs, path);
   }
 
   return jsonResponse({ message: `Route DELETE /api/v1/${path} not found` }, 404, startMs, path);

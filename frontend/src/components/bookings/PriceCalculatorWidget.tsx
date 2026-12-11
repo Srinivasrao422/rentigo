@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Vehicle, PriceQuote } from "../../types";
 import { apiRequest } from "../../lib/api";
 import { useAuthStore } from "../../store/authStore";
-import { rentalDate, rentalDateTime, rentalRange } from "../../lib/rentalDates";
+import { rentalDate, rentalDateTime, rentalRange, isPickupInPast } from "../../lib/rentalDates";
 import { formatCurrency, formatDate } from "../../lib/utils";
 import { Button } from "../ui/Button";
 import { Dialog } from "../ui/Dialog";
@@ -43,13 +43,18 @@ export default function PriceCalculatorWidget({
   const { user } = useAuthStore();
 
   const [startDate, setStartDate] = useState(() => initialDates?.startDate || rentalDate(1));
+  const [startTime, setStartTime] = useState(() => initialDates?.startTime || "10:00");
   const [endDate, setEndDate] = useState(() => initialDates?.endDate || rentalDate(5));
+  const [endTime, setEndTime] = useState(() => initialDates?.endTime || "10:00");
   const [quoteResult, setQuoteResult] = useState<{ key: string; quote?: PriceQuote & { surgeApplied?: boolean; surgePercentage?: number }; failed?: boolean } | null>(null);
   const [quoteAttempt, setQuoteAttempt] = useState(0);
-  const dateError = !rentalRange(startDate, endDate) || startDate < rentalDate()
-    ? "Choose a pickup date and a later return date."
-    : null;
-  const quoteKey = `${vehicle.id}:${startDate}:${endDate}:${user?.id ?? "guest"}:${quoteAttempt}`;
+  const dateError =
+    isPickupInPast(startDate, startTime)
+      ? "Pickup date and time cannot be in the past."
+      : !rentalRange(startDate, endDate, startTime, endTime)
+      ? "Return date and time must be after pickup date and time."
+      : null;
+  const quoteKey = `${vehicle.id}:${startDate}:${startTime}:${endDate}:${endTime}:${user?.id ?? "guest"}:${quoteAttempt}`;
   const matchingResult = quoteResult?.key === quoteKey ? quoteResult : null;
   const quote = dateError ? null : matchingResult?.quote;
   const quoteFailed = !!matchingResult?.failed;
@@ -78,8 +83,8 @@ export default function PriceCalculatorWidget({
     const controller = new AbortController();
     const query = new URLSearchParams({
       vehicleId: vehicle.id,
-      startDate: rentalDateTime(startDate),
-      endDate: rentalDateTime(endDate),
+      startDate: rentalDateTime(startDate, startTime),
+      endDate: rentalDateTime(endDate, endTime),
     });
     apiRequest<PriceQuote>(`/bookings/quote?${query.toString()}`, {
       requiresAuth: false,
@@ -93,12 +98,12 @@ export default function PriceCalculatorWidget({
         if (!controller.signal.aborted) setQuoteResult({ key: quoteKey, failed: true });
       });
     return () => controller.abort();
-  }, [vehicle.id, startDate, endDate, dateError, quoteKey]);
+  }, [vehicle.id, startDate, startTime, endDate, endTime, dateError, quoteKey]);
 
   const handleOpenBookingModal = () => {
     if (!quote?.isAvailable || isLoadingQuote || dateError || quoteFailed) return;
     if (!user) {
-      const returnParams = new URLSearchParams({ startDate, endDate });
+      const returnParams = new URLSearchParams({ startDate, startTime, endDate, endTime });
       if (catalogQuery) returnParams.set("catalog", catalogQuery);
       const returnTo = `/vehicles/${encodeURIComponent(vehicle.id)}?${returnParams.toString()}#booking`;
       router.push(`/login?${new URLSearchParams({ returnTo }).toString()}`);
@@ -113,8 +118,8 @@ export default function PriceCalculatorWidget({
 
     setIsSubmitting(true);
     try {
-      const startIso = rentalDateTime(startDate);
-      const endIso = rentalDateTime(endDate);
+      const startIso = rentalDateTime(startDate, startTime);
+      const endIso = rentalDateTime(endDate, endTime);
       const deliveryFee = isDoorstepDelivery ? 350 : 0;
 
       const booking = await apiRequest("/bookings", {
@@ -197,13 +202,52 @@ export default function PriceCalculatorWidget({
               type="date"
               value={endDate}
               aria-describedby={dateError ? "quote-date-error" : undefined}
-              min={startDate || rentalDate(1)}
+              min={startDate || rentalDate()}
               onChange={(e) => {
                 setQuoteResult(null);
                 setEndDate(e.target.value);
               }}
               className="w-full rounded-xl border border-gray-200 bg-gray-50/50 p-2.5 text-xs font-medium text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-800 dark:bg-gray-800 dark:text-white"
             />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label htmlFor="pickup-time" className="block text-[11px] font-semibold text-gray-600 dark:text-gray-400 mb-1">
+              Pickup time
+            </label>
+            <select
+              id="pickup-time"
+              value={startTime}
+              onChange={(e) => {
+                setQuoteResult(null);
+                setStartTime(e.target.value);
+              }}
+              className="w-full rounded-xl border border-gray-200 bg-gray-50/50 p-2 text-xs font-medium text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-800 dark:bg-gray-800 dark:text-white"
+            >
+              {["06:00", "08:00", "09:00", "10:00", "11:00", "12:00", "14:00", "16:00", "18:00", "20:00", "22:00"].map((t) => (
+                <option key={t} value={t}>{t}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="return-time" className="block text-[11px] font-semibold text-gray-600 dark:text-gray-400 mb-1">
+              Return time
+            </label>
+            <select
+              id="return-time"
+              value={endTime}
+              onChange={(e) => {
+                setQuoteResult(null);
+                setEndTime(e.target.value);
+              }}
+              className="w-full rounded-xl border border-gray-200 bg-gray-50/50 p-2 text-xs font-medium text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-800 dark:bg-gray-800 dark:text-white"
+            >
+              {["06:00", "08:00", "09:00", "10:00", "11:00", "12:00", "14:00", "16:00", "18:00", "20:00", "22:00"].map((t) => (
+                <option key={t} value={t}>{t}</option>
+              ))}
+            </select>
           </div>
         </div>
 
