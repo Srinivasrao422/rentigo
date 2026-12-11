@@ -16,7 +16,45 @@ import {
   pgGetNotifications,
   pgMarkNotificationRead,
   pgGetAdminAnalytics,
+  pgUpdateBookingStatus,
+  pgHandoverBooking,
+  pgReturnBooking,
+  pgCreateVehicle,
+  pgUpdateVehicleStatus,
+  pgApproveVehicle,
+  pgCreateMaintenance,
+  pgDeleteMaintenance,
+  pgGetAgencyDashboard,
+  pgGetAgencyVehicles,
+  pgGetAgencyMaintenance,
+  pgGetAdminUsers,
+  pgGetAdminAgencies,
+  pgGetAdminVehicles,
+  pgGetAuditLogs,
+  pgToggleUserStatus,
+  pgToggleAgencyApproval,
+  pgOverrideBooking,
 } from "@/lib/prismaDb";
+import {
+  sanitizePgUser,
+  pgRegister,
+  pgLogin,
+  pgRefreshToken,
+  pgLogout,
+  pgVerifyEmail,
+  pgResendVerification,
+  pgForgotPassword,
+  pgResetPassword,
+  pgMfaSetup,
+  pgMfaVerify,
+  pgMfaDisable,
+  pgChangePassword,
+  pgGetSessions,
+  pgRevokeSession,
+  pgRevokeOtherSessions,
+  pgDeleteAccountRequest,
+  pgUpdateProfile,
+} from "@/lib/prismaAuthDb";
 import {
   generateBase32Secret,
   verifyTotpCode,
@@ -406,15 +444,24 @@ export async function GET(
 
   // 1b. Current authenticated user profile: GET /auth/me
   if (path === "auth/me") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
-    return jsonResponse({ success: true, data: sanitizeUserPublic(auth.user!) }, 200, startMs, path);
+    return jsonResponse(
+      { success: true, data: dbGate.usePg ? sanitizePgUser(auth.user!) : sanitizeUserPublic(auth.user!) },
+      200,
+      startMs,
+      path
+    );
   }
 
   // 1c. Active sessions: GET /auth/sessions
   if (path === "auth/sessions") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const sessions = await pgGetSessions(auth.user!.id, auth.payload?.sid);
+      return jsonResponse({ success: true, data: sessions }, 200, startMs, path);
+    }
     const now = Date.now();
     const sessions = serverStore.sessions
       .filter((s) => s.userId === auth.user!.id && !s.revokedAt && s.expiresAt > now)
@@ -431,8 +478,12 @@ export async function GET(
 
   // 1d. User notifications: GET /notifications
   if (path === "notifications") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const list = await pgGetNotifications(auth.user!.id);
+      return jsonResponse({ success: true, data: list }, 200, startMs, path);
+    }
     const list = serverStore.notifications.filter((n) => n.userId === auth.user!.id);
     return jsonResponse({ success: true, data: list }, 200, startMs, path);
   }
@@ -811,8 +862,11 @@ export async function GET(
 
   // 9. Agency Dashboard (Agency Owner or Admin)
   if (path === "agencies/dashboard") {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      return jsonResponse({ success: true, data: await pgGetAgencyDashboard(auth.user!) }, 200, startMs, path);
+    }
     expireStalePendingBookings();
 
     const agencyId = auth.user!.agency?.id;
@@ -861,8 +915,12 @@ export async function GET(
 
   // 10. Agency Vehicles (Agency Owner or Admin)
   if (path === "agencies/vehicles") {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const list = await pgGetAgencyVehicles(auth.user!);
+      return jsonResponse({ success: true, count: list.length, data: list }, 200, startMs, path);
+    }
 
     const agencyId = auth.user!.agency?.id;
     const list = serverStore.vehicles.filter(
@@ -873,8 +931,12 @@ export async function GET(
 
   // 11. Agency Maintenance Blocks (Agency Owner or Admin)
   if (path === "agencies/maintenance") {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const list = await pgGetAgencyMaintenance(auth.user!);
+      return jsonResponse({ success: true, count: list.length, data: list }, 200, startMs, path);
+    }
 
     const agencyId = auth.user!.agency?.id;
     const enriched = serverStore.maintenanceBlocks
@@ -899,27 +961,42 @@ export async function GET(
 
   // 13. Admin Health Diagnostics (Admin only)
   if (path === "admin/health") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
     const snapshot = getHealthSnapshot(startMs);
+    const dbStatus = await checkDatabaseReady();
     const mem = process.memoryUsage();
+    let storeCounts = {
+      users: serverStore.users.length,
+      agencies: serverStore.agencies.length,
+      vehicles: serverStore.vehicles.length,
+      bookings: serverStore.bookings.length,
+    };
+    if (dbGate.usePg) {
+      const prisma = getPrismaClient()!;
+      const [users, agencies, vehicles, bookings] = await Promise.all([
+        prisma.user.count(),
+        prisma.agency.count(),
+        prisma.vehicle.count({ where: { isDeleted: false } }),
+        prisma.booking.count(),
+      ]);
+      storeCounts = { users, agencies, vehicles, bookings };
+    }
     return jsonResponse(
       {
         success: true,
         data: {
           ...snapshot,
+          status: dbStatus.connected ? snapshot.status : "Degraded",
+          database: dbStatus.connected ? "postgresql-connected" : "in-memory-dev",
+          latencyMs: dbStatus.connected ? dbStatus.latencyMs : snapshot.latencyMs,
           memoryMb: {
             rss: Math.round(mem.rss / 1024 / 1024),
             heapUsed: Math.round(mem.heapUsed / 1024 / 1024),
             heapTotal: Math.round(mem.heapTotal / 1024 / 1024),
           },
           recentErrors: serverStore.recentErrors,
-          storeCounts: {
-            users: serverStore.users.length,
-            agencies: serverStore.agencies.length,
-            vehicles: serverStore.vehicles.length,
-            bookings: serverStore.bookings.length,
-          },
+          storeCounts,
         },
       },
       200,
@@ -930,30 +1007,46 @@ export async function GET(
 
   // 14. Admin Users (Admin only, stripped of sensitive fields)
   if (path === "admin/users") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const users = await pgGetAdminUsers(searchParams);
+      return jsonResponse({ success: true, count: users.length, data: users }, 200, startMs, path);
+    }
     const safeUsers = serverStore.users.map(sanitizeUserPublic);
     return jsonResponse({ success: true, count: safeUsers.length, data: safeUsers }, 200, startMs, path);
   }
 
   // 15. Admin Agencies (Admin only)
   if (path === "admin/agencies") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const agencies = await pgGetAdminAgencies();
+      return jsonResponse({ success: true, count: agencies.length, data: agencies }, 200, startMs, path);
+    }
     return jsonResponse({ success: true, count: serverStore.agencies.length, data: serverStore.agencies }, 200, startMs, path);
   }
 
   // 16. Admin Vehicles (Admin only)
   if (path === "admin/vehicles") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const vehicles = await pgGetAdminVehicles();
+      return jsonResponse({ success: true, count: vehicles.length, data: vehicles }, 200, startMs, path);
+    }
     return jsonResponse({ success: true, count: serverStore.vehicles.length, data: serverStore.vehicles }, 200, startMs, path);
   }
 
   // 17. Admin Audit Logs (Admin only)
   if (path === "admin/audit-logs") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const logs = await pgGetAuditLogs();
+      return jsonResponse({ success: true, count: logs.length, data: logs }, 200, startMs, path);
+    }
     return jsonResponse({ success: true, count: serverStore.auditLogs.length, data: serverStore.auditLogs }, 200, startMs, path);
   }
 
@@ -977,6 +1070,16 @@ export async function POST(
       return jsonResponse(
         { message: "Too many login attempts. Please wait 15 minutes before retrying." },
         429,
+        startMs,
+        path
+      );
+    }
+
+    if (dbGate.usePg) {
+      const res = await pgLogin(body, request);
+      return jsonResponse(
+        { success: res.status === 200, message: res.message, ...(res.mfaRequired ? { mfaRequired: true } : {}), ...(res.data ? { data: res.data } : {}) },
+        res.status,
         startMs,
         path
       );
@@ -1064,6 +1167,16 @@ export async function POST(
       return jsonResponse(
         { message: "Too many registration attempts. Please try again later." },
         429,
+        startMs,
+        path
+      );
+    }
+
+    if (dbGate.usePg) {
+      const res = await pgRegister(body, request);
+      return jsonResponse(
+        { success: res.status === 201, message: res.message, ...(res.data ? { data: res.data } : {}) },
+        res.status,
         startMs,
         path
       );
@@ -1195,6 +1308,10 @@ export async function POST(
     if (!refreshToken) {
       return jsonResponse({ message: "Refresh token required" }, 400, startMs, path);
     }
+    if (dbGate.usePg) {
+      const res = await pgRefreshToken(String(refreshToken));
+      return jsonResponse({ success: res.status === 200, ...(res.message ? { message: res.message } : {}), ...(res.data ? { data: res.data } : {}) }, res.status, startMs, path);
+    }
 
     const payload = verifyToken(String(refreshToken), "refresh");
     if (!payload) {
@@ -1231,12 +1348,16 @@ export async function POST(
 
   // 4. Auth: Logout (revokes current session & refresh token)
   if (path === "auth/logout") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.user) {
-      auth.user.refreshToken = null;
-      if (auth.payload?.sid) {
-        const sess = serverStore.sessions.find((s) => s.id === auth.payload!.sid);
-        if (sess) sess.revokedAt = new Date().toISOString();
+      if (dbGate.usePg) {
+        await pgLogout(auth.user.id, auth.payload?.sid);
+      } else {
+        auth.user.refreshToken = null;
+        if (auth.payload?.sid) {
+          const sess = serverStore.sessions.find((s) => s.id === auth.payload!.sid);
+          if (sess) sess.revokedAt = new Date().toISOString();
+        }
       }
     }
     return jsonResponse({ success: true, message: "Logged out successfully" }, 200, startMs, path);
@@ -1247,6 +1368,10 @@ export async function POST(
     const { token } = body;
     if (!token) {
       return jsonResponse({ message: "Verification token is required" }, 400, startMs, path);
+    }
+    if (dbGate.usePg) {
+      const res = await pgVerifyEmail(String(token));
+      return jsonResponse({ success: res.status === 200, message: res.message }, res.status, startMs, path);
     }
     const tokenHash = hashTokenSha256(String(token));
     const user = serverStore.users.find(
@@ -1267,10 +1392,14 @@ export async function POST(
 
   // 4c. Auth: Resend Verification Email (60-second cooldown)
   if (path === "auth/resend-verification") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     const targetEmail = auth.user?.email || body.email;
     if (!targetEmail) {
       return jsonResponse({ message: "Email or authentication required" }, 400, startMs, path);
+    }
+    if (dbGate.usePg) {
+      const res = await pgResendVerification(String(targetEmail));
+      return jsonResponse({ success: res.status === 200, message: res.message, ...(res.data ? { data: res.data } : {}) }, res.status, startMs, path);
     }
     const user = serverStore.users.find(
       (u) => u.email.toLowerCase() === String(targetEmail).toLowerCase()
@@ -1327,6 +1456,10 @@ export async function POST(
     if (!email) {
       return jsonResponse({ message: "Email is required" }, 400, startMs, path);
     }
+    if (dbGate.usePg) {
+      const res = await pgForgotPassword(String(email));
+      return jsonResponse({ success: true, message: res.message }, 200, startMs, path);
+    }
     const user = serverStore.users.find((u) => u.email.toLowerCase() === String(email).toLowerCase());
     if (user) {
       const token = crypto.randomBytes(20).toString("hex");
@@ -1359,6 +1492,10 @@ export async function POST(
         path
       );
     }
+    if (dbGate.usePg) {
+      const res = await pgResetPassword(String(token), String(newPassword));
+      return jsonResponse({ success: res.status === 200, message: res.message }, res.status, startMs, path);
+    }
 
     const idx = serverStore.passwordResetTokens.findIndex(
       (entry) => entry.token === token && entry.expiresAt > Date.now()
@@ -1382,8 +1519,12 @@ export async function POST(
 
   // 7. Auth: TOTP MFA Setup (generates Base32 secret + otpauth URL + 8 hashed recovery codes)
   if (path === "auth/mfa/setup") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const data = await pgMfaSetup(auth.user!.id, auth.user!.email);
+      return jsonResponse({ success: true, data }, 200, startMs, path);
+    }
     const secret = generateBase32Secret();
     const otpauthUrl = buildOtpAuthUrl(auth.user!.email, secret, "RentiGo");
     const recovery = generateRecoveryCodes(8);
@@ -1406,9 +1547,13 @@ export async function POST(
 
   // 7b. Auth: TOTP MFA Verify & Activate
   if (path === "auth/mfa/verify") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
     const { code } = body;
+    if (dbGate.usePg) {
+      const res = await pgMfaVerify(auth.user!.id, String(code || ""));
+      return jsonResponse({ success: res.status === 200, message: res.message, ...(res.data ? { data: res.data } : {}) }, res.status, startMs, path);
+    }
     const secret = auth.user!.pendingMfaSecret;
     if (!secret) {
       return jsonResponse({ message: "No pending MFA setup found. Start setup first." }, 400, startMs, path);
@@ -1424,9 +1569,13 @@ export async function POST(
 
   // 7c. Auth: TOTP MFA Disable (requires password reauthentication + TOTP/recovery code)
   if (path === "auth/mfa/disable") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
     const { password, code } = body;
+    if (dbGate.usePg) {
+      const res = await pgMfaDisable(auth.user!.id, String(password || ""), String(code || ""));
+      return jsonResponse({ success: res.status === 200, message: res.message, ...(res.data ? { data: res.data } : {}) }, res.status, startMs, path);
+    }
     if (!password || !verifyPasswordSync(String(password), auth.user!.passwordHash)) {
       return jsonResponse({ message: "Current password verification failed" }, 401, startMs, path);
     }
@@ -1448,14 +1597,18 @@ export async function POST(
 
   // 7d. Auth: Change Password (requires current password, revokes other sessions)
   if (path === "auth/change-password") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
     const { currentPassword, newPassword } = body;
-    if (!currentPassword || !verifyPasswordSync(String(currentPassword), auth.user!.passwordHash)) {
-      return jsonResponse({ message: "Current password is incorrect" }, 401, startMs, path);
-    }
     if (!newPassword || String(newPassword).length < 8) {
       return jsonResponse({ message: "New password must be at least 8 characters" }, 400, startMs, path);
+    }
+    if (dbGate.usePg) {
+      const res = await pgChangePassword(auth.user!.id, auth.payload?.sid, String(currentPassword || ""), String(newPassword));
+      return jsonResponse({ success: res.status === 200, message: res.message }, res.status, startMs, path);
+    }
+    if (!currentPassword || !verifyPasswordSync(String(currentPassword), auth.user!.passwordHash)) {
+      return jsonResponse({ message: "Current password is incorrect" }, 401, startMs, path);
     }
     auth.user!.passwordHash = hashPasswordSync(String(newPassword));
     const currentSid = auth.payload?.sid;
@@ -1469,8 +1622,12 @@ export async function POST(
 
   // 7e. Auth: Revoke Other Sessions
   if (path === "auth/sessions/revoke-others") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const revokedCount = await pgRevokeOtherSessions(auth.user!.id, auth.payload?.sid);
+      return jsonResponse({ success: true, message: `Revoked ${revokedCount} other session(s).` }, 200, startMs, path);
+    }
     const currentSid = auth.payload?.sid;
     let revokedCount = 0;
     for (const s of serverStore.sessions) {
@@ -1484,9 +1641,13 @@ export async function POST(
 
   // 7f. Auth: Account Deletion Request (requires password reauthentication)
   if (path === "auth/account/delete-request") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
     const { password } = body;
+    if (dbGate.usePg) {
+      const res = await pgDeleteAccountRequest(auth.user!.id, String(password || ""));
+      return jsonResponse({ success: res.status === 200, message: res.message }, res.status, startMs, path);
+    }
     if (!password || !verifyPasswordSync(String(password), auth.user!.passwordHash)) {
       return jsonResponse({ message: "Password verification failed" }, 401, startMs, path);
     }
@@ -1646,8 +1807,14 @@ export async function POST(
 
   // 9. Add Vehicle: POST /vehicles (Agency Owner or Admin)
   if (path === "vehicles") {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+
+    if (dbGate.usePg) {
+      const res = await pgCreateVehicle(auth.user!, body);
+      if (res.status >= 400) return jsonResponse({ message: res.message }, res.status, startMs, path);
+      return jsonResponse({ success: true, message: "Vehicle added successfully", data: res.data }, 201, startMs, path);
+    }
 
     const agencyId = auth.user!.agency?.id || "ag-001";
     const agencyObj = serverStore.agencies.find((a) => a.id === agencyId);
@@ -1713,8 +1880,14 @@ export async function POST(
 
   // 10. Maintenance: POST /vehicles/:id/maintenance (Agency Owner of vehicle or Admin)
   if (route[0] === "vehicles" && route[2] === "maintenance") {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+
+    if (dbGate.usePg) {
+      const res = await pgCreateMaintenance(route[1], auth.user!, body);
+      if (res.status >= 400) return jsonResponse({ message: res.message }, res.status, startMs, path);
+      return jsonResponse({ success: true, message: "Vehicle placed in maintenance & dates blocked", data: res.data }, 201, startMs, path);
+    }
 
     const id = route[1];
     const vehicle = serverStore.vehicles.find((v) => v.id === id && !v.isDeleted);
@@ -1785,9 +1958,13 @@ export async function POST(
 
   // 13. Save Vehicle: POST /customer/saved-vehicles/:vehicleId
   if (route[0] === "customer" && route[1] === "saved-vehicles" && route.length === 3) {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
     const vehicleId = route[2];
+    if (dbGate.usePg) {
+      const data = await pgSaveVehicle(auth.user!.id, vehicleId);
+      return jsonResponse({ success: true, data }, 201, startMs, path);
+    }
     const vehicle = serverStore.vehicles.find((v) => v.id === vehicleId && !v.isDeleted);
     if (!vehicle) return jsonResponse({ message: "Vehicle not found" }, 404, startMs, path);
     const list = serverStore.savedVehiclesByUser[auth.user!.id] || [];
@@ -1808,13 +1985,17 @@ export async function PATCH(
   const { route } = await params;
   const path = route.join("/");
   const body = await request.json().catch(() => ({}));
+  const dbGate = await ensureDatabaseGate();
+  if (dbGate.errorResponse) return dbGate.errorResponse;
 
   // 0. Update Own Profile: PATCH /auth/me
   if (path === "auth/me") {
-    const dbGate = await ensureDatabaseGate();
-    if (dbGate.errorResponse) return dbGate.errorResponse;
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const updated = await pgUpdateProfile(auth.user!.id, body);
+      return jsonResponse({ success: true, message: "Profile updated", data: updated }, 200, startMs, path);
+    }
     if (typeof body.firstName === "string" && body.firstName.trim()) {
       auth.user!.firstName = body.firstName.trim();
     }
@@ -1829,8 +2010,14 @@ export async function PATCH(
 
   // 1. Handover Check-In: PATCH /bookings/:id/handover (Agency Owner of vehicle or Admin)
   if (route[0] === "bookings" && route[2] === "handover") {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+
+    if (dbGate.usePg) {
+      const res = await pgHandoverBooking(route[1], auth.user!, body);
+      if (res.status >= 400) return jsonResponse({ message: res.message }, res.status, startMs, path);
+      return jsonResponse({ success: true, message: "Vehicle handover check-in completed. Rental is now ACTIVE.", data: res.data }, 200, startMs, path);
+    }
 
     const bookingId = route[1];
     const booking = serverStore.bookings.find((b) => b.id === bookingId);
@@ -1879,8 +2066,14 @@ export async function PATCH(
 
   // 2. Return Inspection & Settlement: PATCH /bookings/:id/return (Agency Owner of vehicle or Admin)
   if (route[0] === "bookings" && route[2] === "return") {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+
+    if (dbGate.usePg) {
+      const res = await pgReturnBooking(route[1], auth.user!, body);
+      if (res.status >= 400) return jsonResponse({ message: res.message }, res.status, startMs, path);
+      return jsonResponse({ success: true, message: "Return completed and deposit settlement recorded! Vehicle is now AVAILABLE.", data: res.data }, 200, startMs, path);
+    }
 
     const bookingId = route[1];
     const booking = serverStore.bookings.find((b) => b.id === bookingId);
@@ -1940,10 +2133,15 @@ export async function PATCH(
 
   // 3. Admin Dispute Override: PATCH /admin/bookings/:id/override (Admin only)
   if (route[0] === "admin" && route[1] === "bookings" && route[3] === "override") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
 
     const bookingId = route[2];
+    if (dbGate.usePg) {
+      const updated = await pgOverrideBooking(bookingId, auth.user!, body);
+      if (!updated) return jsonResponse({ message: "Booking not found" }, 404, startMs, path);
+      return jsonResponse({ success: true, message: "Booking overridden by Admin", data: updated }, 200, startMs, path);
+    }
     const booking = serverStore.bookings.find((b) => b.id === bookingId);
     if (!booking) return jsonResponse({ message: "Booking not found" }, 404, startMs, path);
 
@@ -1976,10 +2174,15 @@ export async function PATCH(
 
   // 4. Update Booking Status: PATCH /bookings/:id/status (RBAC + Ownership)
   if (route[0] === "bookings" && route[2] === "status") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
 
     const bookingId = route[1];
+    if (dbGate.usePg) {
+      const res = await pgUpdateBookingStatus(bookingId, auth.user!, body.status, body.reason || body.rejectionReason || body.cancellationReason);
+      if (res.status >= 400) return jsonResponse({ message: res.message }, res.status, startMs, path);
+      return jsonResponse({ success: true, message: `Booking status updated to ${body.status}`, data: res.data }, 200, startMs, path);
+    }
     const booking = serverStore.bookings.find((b) => b.id === bookingId);
     if (!booking) return jsonResponse({ message: "Booking not found" }, 404, startMs, path);
 
@@ -2048,10 +2251,15 @@ export async function PATCH(
 
   // 5. Admin User Status: PATCH /admin/users/:id/status (Admin only)
   if (route[0] === "admin" && route[1] === "users" && route[3] === "status") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
 
     const userId = route[2];
+    if (dbGate.usePg) {
+      const updated = await pgToggleUserStatus(userId, auth.user!, body.isActive);
+      if (!updated) return jsonResponse({ message: "User not found" }, 404, startMs, path);
+      return jsonResponse({ success: true, message: "User status updated", data: updated }, 200, startMs, path);
+    }
     const targetUser = serverStore.users.find((u) => u.id === userId);
     if (!targetUser) return jsonResponse({ message: "User not found" }, 404, startMs, path);
     targetUser.isActive = body.isActive !== undefined ? body.isActive : !targetUser.isActive;
@@ -2072,10 +2280,15 @@ export async function PATCH(
 
   // 6. Admin Agency Approval: PATCH /admin/agencies/:id/approval (Admin only)
   if (route[0] === "admin" && route[1] === "agencies" && route[3] === "approval") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
 
     const agencyId = route[2];
+    if (dbGate.usePg) {
+      const updated = await pgToggleAgencyApproval(agencyId, auth.user!, body.isApproved);
+      if (!updated) return jsonResponse({ message: "Agency not found" }, 404, startMs, path);
+      return jsonResponse({ success: true, message: "Agency approval updated", data: updated }, 200, startMs, path);
+    }
     const agency = serverStore.agencies.find((a) => a.id === agencyId);
     if (!agency) return jsonResponse({ message: "Agency not found" }, 404, startMs, path);
     agency.isApproved = body.isApproved;
@@ -2096,10 +2309,15 @@ export async function PATCH(
 
   // 7. Vehicle Approval: PATCH /vehicles/:id/approval (Admin only)
   if (route[0] === "vehicles" && route[2] === "approval") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
 
     const vehicleId = route[1];
+    if (dbGate.usePg) {
+      const res = await pgApproveVehicle(vehicleId, auth.user!, body);
+      if (res.status >= 400) return jsonResponse({ message: res.message }, res.status, startMs, path);
+      return jsonResponse({ success: true, message: "Vehicle approval status updated", data: res.data }, 200, startMs, path);
+    }
     const vehicle = serverStore.vehicles.find((v) => v.id === vehicleId);
     if (!vehicle) return jsonResponse({ message: "Vehicle not found" }, 404, startMs, path);
     vehicle.approvalStatus = body.approvalStatus || (body.isApproved ? "APPROVED" : "REJECTED");
@@ -2121,10 +2339,15 @@ export async function PATCH(
 
   // 8. Vehicle Status: PATCH /vehicles/:id/status (Agency Owner of vehicle or Admin)
   if (route[0] === "vehicles" && route[2] === "status") {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
 
     const vehicleId = route[1];
+    if (dbGate.usePg) {
+      const res = await pgUpdateVehicleStatus(vehicleId, auth.user!, body.status);
+      if (res.status >= 400) return jsonResponse({ message: res.message }, res.status, startMs, path);
+      return jsonResponse({ success: true, message: "Vehicle status updated", data: res.data }, 200, startMs, path);
+    }
     const vehicle = serverStore.vehicles.find((v) => v.id === vehicleId && !v.isDeleted);
     if (!vehicle) return jsonResponse({ message: "Vehicle not found" }, 404, startMs, path);
 
@@ -2138,8 +2361,13 @@ export async function PATCH(
 
   // 0b. Mark Notification Read: PATCH /notifications/:id/read
   if (route[0] === "notifications" && route[2] === "read") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const notif = await pgMarkNotificationRead(auth.user!.id, route[1]);
+      if (!notif) return jsonResponse({ message: "Notification not found" }, 404, startMs, path);
+      return jsonResponse({ success: true, data: notif }, 200, startMs, path);
+    }
     const notif = serverStore.notifications.find(
       (n) => n.id === route[1] && n.userId === auth.user!.id
     );
@@ -2163,8 +2391,13 @@ export async function DELETE(
 
   // 0. Revoke Specific Session: DELETE /auth/sessions/:id
   if (route[0] === "auth" && route[1] === "sessions" && route.length === 3) {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const ok = await pgRevokeSession(auth.user!.id, route[2]);
+      if (!ok) return jsonResponse({ message: "Session not found" }, 404, startMs, path);
+      return jsonResponse({ success: true, message: "Session revoked" }, 200, startMs, path);
+    }
     const sess = serverStore.sessions.find(
       (s) => s.id === route[2] && s.userId === auth.user!.id
     );
@@ -2175,11 +2408,16 @@ export async function DELETE(
 
   // 1. Remove Maintenance Block: DELETE /vehicles/:id/maintenance/:blockId
   if (route[0] === "vehicles" && route[2] === "maintenance" && route.length >= 4) {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
 
     const vehicleId = route[1];
     const blockId = route[3];
+    if (dbGate.usePg) {
+      const res = await pgDeleteMaintenance(vehicleId, blockId, auth.user!);
+      if (res.status >= 400) return jsonResponse({ message: res.message }, res.status, startMs, path);
+      return jsonResponse({ success: true, message: "Maintenance block removed and vehicle restored to AVAILABLE" }, 200, startMs, path);
+    }
 
     const vehicle = serverStore.vehicles.find((v) => v.id === vehicleId);
     if (auth.user!.role === "AGENCY_OWNER" && vehicle?.agencyId !== auth.user!.agency?.id) {
@@ -2212,9 +2450,13 @@ export async function DELETE(
 
   // 2. Unsave Vehicle: DELETE /customer/saved-vehicles/:vehicleId
   if (route[0] === "customer" && route[1] === "saved-vehicles" && route.length === 3) {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
     const vehicleId = route[2];
+    if (dbGate.usePg) {
+      const data = await pgUnsaveVehicle(auth.user!.id, vehicleId);
+      return jsonResponse({ success: true, data }, 200, startMs, path);
+    }
     const list = serverStore.savedVehiclesByUser[auth.user!.id] || [];
     serverStore.savedVehiclesByUser[auth.user!.id] = list.filter((id) => id !== vehicleId);
     return jsonResponse({ success: true, data: serverStore.savedVehiclesByUser[auth.user!.id] }, 200, startMs, path);

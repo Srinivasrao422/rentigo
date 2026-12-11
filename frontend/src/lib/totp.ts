@@ -103,3 +103,34 @@ export function generateRecoveryCodes(count = 8): { plain: string[]; hashed: str
 export function hashTokenSha256(token: string): string {
   return crypto.createHash("sha256").update(String(token)).digest("hex");
 }
+
+function getMfaKey(): Buffer {
+  const raw =
+    process.env.MFA_ENCRYPTION_KEY ||
+    process.env.JWT_SECRET ||
+    "rentigo-dev-mfa-key-change-in-prod";
+  return crypto.createHash("sha256").update(raw).digest();
+}
+
+export function encryptMfaSecret(plainSecret: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", getMfaKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(plainSecret, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+
+export function decryptMfaSecret(storedSecret: string): string {
+  if (!storedSecret) return "";
+  if (!storedSecret.startsWith("enc:v1:")) {
+    return storedSecret;
+  }
+  const parts = storedSecret.split(":");
+  if (parts.length !== 5) return "";
+  const iv = Buffer.from(parts[2], "hex");
+  const tag = Buffer.from(parts[3], "hex");
+  const data = Buffer.from(parts[4], "hex");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", getMfaKey(), iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+}

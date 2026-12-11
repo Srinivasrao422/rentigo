@@ -105,6 +105,7 @@ model User {
   emailVerifyResentAt    DateTime?
   mfaEnabled             Boolean   @default(false)
   mfaSecret              String?
+  pendingMfaSecret       String?
   mfaRecoveryCodes       String[]
   passwordResetTokenHash String?
   passwordResetExpiresAt DateTime?
@@ -258,16 +259,18 @@ model Booking {
 }
 
 model MaintenanceBlock {
-  id        String            @id @default(uuid())
-  vehicleId String
-  vehicle   Vehicle           @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
-  startDate DateTime
-  endDate   DateTime
-  reason    String
-  status    MaintenanceStatus @default(SCHEDULED)
-  notes     String?
-  createdAt DateTime          @default(now())
-  updatedAt DateTime          @updatedAt
+  id            String            @id @default(uuid())
+  vehicleId     String
+  vehicle       Vehicle           @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  startDate     DateTime
+  endDate       DateTime
+  reason        String
+  cost          Decimal?          @db.Decimal(10, 2)
+  serviceCenter String?
+  status        MaintenanceStatus @default(SCHEDULED)
+  notes         String?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
 
   @@index([vehicleId, startDate, endDate])
 }

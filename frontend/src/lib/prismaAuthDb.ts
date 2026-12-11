@@ -1,0 +1,530 @@
+import crypto from "crypto";
+import { NextRequest } from "next/server";
+import { getPrismaClient } from "./prisma";
+import { hashPasswordSync, verifyPasswordSync, signToken, verifyToken } from "./serverAuth";
+import {
+  generateBase32Secret,
+  verifyTotpCode,
+  buildOtpAuthUrl,
+  generateRecoveryCodes,
+  hashTokenSha256,
+  encryptMfaSecret,
+  decryptMfaSecret,
+} from "./totp";
+import { sendVerificationEmail, sendPasswordResetEmail } from "./emailService";
+
+export function sanitizePgUser(user: any) {
+  if (!user) return null;
+  const {
+    password: _pw,
+    refreshToken: _rt,
+    mfaSecret: _ms,
+    pendingMfaSecret: _pms,
+    mfaRecoveryCodes: _mrc,
+    emailVerifyTokenHash: _evth,
+    passwordResetTokenHash: _prth,
+    ...safe
+  } = user;
+  return safe;
+}
+
+export async function pgRegister(body: any, request: NextRequest) {
+  const prisma = getPrismaClient()!;
+  const email = String(body.email || "").trim().toLowerCase();
+  const password = String(body.password || "");
+  if (!email || password.length < 8) {
+    return { status: 400, message: "Valid email and password (minimum 8 characters) are required" };
+  }
+
+  const existing = await prisma.user.findUnique({ where: { email } });
+  if (existing) {
+    return { status: 400, message: "Email is already registered" };
+  }
+
+  const safeRole = body.role === "AGENCY_OWNER" ? "AGENCY_OWNER" : "CUSTOMER";
+  const rawVerifyToken = crypto.randomBytes(24).toString("hex");
+
+  const created = await prisma.$transaction(async (tx) => {
+    const user = await tx.user.create({
+      data: {
+        email,
+        password: hashPasswordSync(password),
+        firstName: body.firstName || "User",
+        lastName: body.lastName || "",
+        phone: body.phone || null,
+        role: safeRole,
+        isActive: true,
+        emailVerified: false,
+        emailVerifyTokenHash: hashTokenSha256(rawVerifyToken),
+        emailVerifyExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        emailVerifyResentAt: new Date(),
+        mfaEnabled: false,
+        mfaRecoveryCodes: [],
+        ...(safeRole === "AGENCY_OWNER" && body.agencyName
+          ? {
+              agency: {
+                create: {
+                  name: body.agencyName,
+                  description: "Independent rental fleet on RentiGo.",
+                  address: body.address || "100 Main St",
+                  city: body.city || "Bengaluru",
+                  state: body.state || "KA",
+                  postalCode: body.postalCode || "560001",
+                  contactPhone: body.phone || "+91 98000 00000",
+                  contactEmail: email,
+                  isApproved: false,
+                },
+              },
+            }
+          : {}),
+      },
+      include: { agency: true },
+    });
+
+    const session = await tx.userSession.create({
+      data: {
+        userId: user.id,
+        refreshTokenHash: "pending",
+        userAgent: request.headers.get("user-agent") || "Unknown browser",
+        ipAddress: request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1",
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      },
+    });
+
+    const tokenPayload = {
+      id: user.id,
+      email: user.email,
+      role: user.role as any,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      agencyId: user.agency?.id,
+      sid: session.id,
+    };
+
+    const accessToken = signToken(tokenPayload, "access");
+    const refreshToken = signToken(tokenPayload, "refresh");
+
+    await tx.userSession.update({
+      where: { id: session.id },
+      data: { refreshTokenHash: hashTokenSha256(refreshToken) },
+    });
+    await tx.user.update({
+      where: { id: user.id },
+      data: { refreshToken: hashTokenSha256(refreshToken) },
+    });
+
+    return { user, accessToken, refreshToken };
+  });
+
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+  const emailDelivery = await sendVerificationEmail(
+    created.user.email,
+    `${appUrl}/verify-email?token=${rawVerifyToken}`
+  );
+
+  return {
+    status: 201,
+    data: {
+      user: sanitizePgUser(created.user),
+      accessToken: created.accessToken,
+      refreshToken: created.refreshToken,
+      emailDelivery,
+    },
+    message: emailDelivery.delivered
+      ? "Registration successful. Please check your email to verify your account."
+      : "Registration successful. Email verification is pending (email provider not configured).",
+  };
+}
+
+export async function pgLogin(body: any, request: NextRequest) {
+  const prisma = getPrismaClient()!;
+  const email = String(body.email || "").trim().toLowerCase();
+  const password = String(body.password || "");
+  if (!email || !password) {
+    return { status: 400, message: "Email and password are required" };
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { email },
+    include: { agency: true },
+  });
+
+  if (!user || !user.isActive || !verifyPasswordSync(password, user.password)) {
+    return { status: 401, message: "Invalid email or password" };
+  }
+
+  if (user.mfaEnabled && user.mfaSecret) {
+    const mfaCode = body.mfaCode ? String(body.mfaCode).trim() : "";
+    if (!mfaCode) {
+      return { status: 403, message: "Multi-factor authentication code required", mfaRequired: true };
+    }
+    const plainSecret = decryptMfaSecret(user.mfaSecret);
+    const totpOk = verifyTotpCode(plainSecret, mfaCode);
+    let recoveryOk = false;
+    if (!totpOk && Array.isArray(user.mfaRecoveryCodes)) {
+      const hashedCode = hashTokenSha256(mfaCode.toUpperCase());
+      const idx = user.mfaRecoveryCodes.indexOf(hashedCode);
+      if (idx !== -1) {
+        recoveryOk = true;
+        const remaining = [...user.mfaRecoveryCodes];
+        remaining.splice(idx, 1);
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { mfaRecoveryCodes: remaining },
+        });
+      }
+    }
+    if (!totpOk && !recoveryOk) {
+      return { status: 401, message: "Invalid MFA verification code" };
+    }
+  }
+
+  const session = await prisma.userSession.create({
+    data: {
+      userId: user.id,
+      refreshTokenHash: "pending",
+      userAgent: request.headers.get("user-agent") || "Unknown browser",
+      ipAddress: request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1",
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    },
+  });
+
+  const tokenPayload = {
+    id: user.id,
+    email: user.email,
+    role: user.role as any,
+    firstName: user.firstName,
+    lastName: user.lastName,
+    agencyId: user.agency?.id,
+    sid: session.id,
+  };
+  const accessToken = signToken(tokenPayload, "access");
+  const refreshToken = signToken(tokenPayload, "refresh");
+
+  await prisma.$transaction([
+    prisma.userSession.update({
+      where: { id: session.id },
+      data: { refreshTokenHash: hashTokenSha256(refreshToken) },
+    }),
+    prisma.user.update({
+      where: { id: user.id },
+      data: { refreshToken: hashTokenSha256(refreshToken) },
+    }),
+  ]);
+
+  return {
+    status: 200,
+    message: "Login successful",
+    data: { user: sanitizePgUser(user), accessToken, refreshToken },
+  };
+}
+
+export async function pgRefreshToken(incomingRefreshToken: string) {
+  const prisma = getPrismaClient()!;
+  const payload = verifyToken(String(incomingRefreshToken), "refresh");
+  if (!payload) {
+    return { status: 401, message: "Invalid or expired refresh token" };
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { id: payload.id },
+    include: { agency: true },
+  });
+  const incomingHash = hashTokenSha256(incomingRefreshToken);
+
+  if (!user || !user.isActive || user.refreshToken !== incomingHash) {
+    return { status: 401, message: "Refresh token revoked or user inactive" };
+  }
+
+  if (payload.sid) {
+    const sess = await prisma.userSession.findUnique({ where: { id: payload.sid } });
+    if (!sess || sess.revokedAt || sess.expiresAt < new Date()) {
+      return { status: 401, message: "Session has been revoked or expired" };
+    }
+  }
+
+  const tokenPayload = {
+    id: user.id,
+    email: user.email,
+    role: user.role as any,
+    firstName: user.firstName,
+    lastName: user.lastName,
+    agencyId: user.agency?.id,
+    sid: payload.sid,
+  };
+  const newAccessToken = signToken(tokenPayload, "access");
+  const newRefreshToken = signToken(tokenPayload, "refresh");
+  const newHash = hashTokenSha256(newRefreshToken);
+
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: user.id }, data: { refreshToken: newHash } }),
+    ...(payload.sid
+      ? [prisma.userSession.update({ where: { id: payload.sid }, data: { refreshTokenHash: newHash } })]
+      : []),
+  ]);
+
+  return { status: 200, data: { accessToken: newAccessToken, refreshToken: newRefreshToken } };
+}
+
+export async function pgLogout(userId: string, sid?: string) {
+  const prisma = getPrismaClient()!;
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: userId }, data: { refreshToken: null } }),
+    ...(sid
+      ? [prisma.userSession.updateMany({ where: { id: sid, userId }, data: { revokedAt: new Date() } })]
+      : []),
+  ]);
+}
+
+export async function pgVerifyEmail(token: string) {
+  const prisma = getPrismaClient()!;
+  const tokenHash = hashTokenSha256(token);
+  const user = await prisma.user.findFirst({
+    where: {
+      emailVerifyTokenHash: tokenHash,
+      emailVerifyExpiresAt: { gt: new Date() },
+    },
+  });
+  if (!user) {
+    return { status: 400, message: "Invalid or expired email verification token" };
+  }
+  await prisma.user.update({
+    where: { id: user.id },
+    data: {
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      emailVerifyTokenHash: null,
+      emailVerifyExpiresAt: null,
+    },
+  });
+  return { status: 200, message: "Email address verified successfully" };
+}
+
+export async function pgResendVerification(email: string) {
+  const prisma = getPrismaClient()!;
+  const user = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
+  if (!user) {
+    return { status: 200, message: "If an account exists, a verification email has been sent." };
+  }
+  if (user.emailVerified) {
+    return { status: 400, message: "Email address is already verified" };
+  }
+  if (user.emailVerifyResentAt && Date.now() - user.emailVerifyResentAt.getTime() < 60 * 1000) {
+    const waitSec = Math.ceil((60 * 1000 - (Date.now() - user.emailVerifyResentAt.getTime())) / 1000);
+    return { status: 429, message: `Please wait ${waitSec} seconds before requesting another verification email.` };
+  }
+
+  const rawVerifyToken = crypto.randomBytes(24).toString("hex");
+  await prisma.user.update({
+    where: { id: user.id },
+    data: {
+      emailVerifyTokenHash: hashTokenSha256(rawVerifyToken),
+      emailVerifyExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      emailVerifyResentAt: new Date(),
+    },
+  });
+
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+  const emailDelivery = await sendVerificationEmail(user.email, `${appUrl}/verify-email?token=${rawVerifyToken}`);
+  return {
+    status: 200,
+    message: emailDelivery.delivered
+      ? "Verification email sent."
+      : "Verification token rotated, but email provider is not configured.",
+    data: { emailDelivery },
+  };
+}
+
+export async function pgForgotPassword(email: string) {
+  const prisma = getPrismaClient()!;
+  const user = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
+  if (user) {
+    const rawToken = crypto.randomBytes(20).toString("hex");
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        passwordResetTokenHash: hashTokenSha256(rawToken),
+        passwordResetExpiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      },
+    });
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+    await sendPasswordResetEmail(user.email, `${appUrl}/login?resetToken=${rawToken}`);
+  }
+  return { status: 200, message: "If an account exists for that email, a password reset link has been issued." };
+}
+
+export async function pgResetPassword(token: string, newPassword: string) {
+  const prisma = getPrismaClient()!;
+  const user = await prisma.user.findFirst({
+    where: {
+      passwordResetTokenHash: hashTokenSha256(token),
+      passwordResetExpiresAt: { gt: new Date() },
+    },
+  });
+  if (!user) {
+    return { status: 400, message: "Invalid or expired password reset token" };
+  }
+  await prisma.$transaction([
+    prisma.user.update({
+      where: { id: user.id },
+      data: {
+        password: hashPasswordSync(newPassword),
+        refreshToken: null,
+        passwordResetTokenHash: null,
+        passwordResetExpiresAt: null,
+      },
+    }),
+    prisma.userSession.updateMany({
+      where: { userId: user.id, revokedAt: null },
+      data: { revokedAt: new Date() },
+    }),
+  ]);
+  return { status: 200, message: "Password reset successfully. Please sign in." };
+}
+
+export async function pgMfaSetup(userId: string, email: string) {
+  const prisma = getPrismaClient()!;
+  const secret = generateBase32Secret();
+  const otpauthUrl = buildOtpAuthUrl(email, secret, "RentiGo");
+  const recovery = generateRecoveryCodes(8);
+
+  await prisma.user.update({
+    where: { id: userId },
+    data: {
+      pendingMfaSecret: encryptMfaSecret(secret),
+      mfaRecoveryCodes: recovery.hashed,
+    },
+  });
+
+  return { secret, otpauthUrl, recoveryCodes: recovery.plain };
+}
+
+export async function pgMfaVerify(userId: string, code: string) {
+  const prisma = getPrismaClient()!;
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user?.pendingMfaSecret) {
+    return { status: 400, message: "No pending MFA setup found. Start setup first." };
+  }
+  const plainSecret = decryptMfaSecret(user.pendingMfaSecret);
+  if (!verifyTotpCode(plainSecret, code)) {
+    return { status: 400, message: "Invalid 6-digit authenticator code" };
+  }
+  await prisma.user.update({
+    where: { id: userId },
+    data: {
+      mfaSecret: user.pendingMfaSecret,
+      pendingMfaSecret: null,
+      mfaEnabled: true,
+    },
+  });
+  return { status: 200, message: "Multi-factor authentication enabled", data: { mfaEnabled: true } };
+}
+
+export async function pgMfaDisable(userId: string, password: string, code: string) {
+  const prisma = getPrismaClient()!;
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user || !verifyPasswordSync(password, user.password)) {
+    return { status: 401, message: "Current password verification failed" };
+  }
+  if (user.mfaEnabled && user.mfaSecret) {
+    const plainSecret = decryptMfaSecret(user.mfaSecret);
+    const totpOk = verifyTotpCode(plainSecret, code);
+    const recIdx = (user.mfaRecoveryCodes || []).indexOf(hashTokenSha256(code.toUpperCase()));
+    if (!totpOk && recIdx === -1) {
+      return { status: 401, message: "Valid MFA or recovery code required" };
+    }
+  }
+  await prisma.user.update({
+    where: { id: userId },
+    data: { mfaEnabled: false, mfaSecret: null, pendingMfaSecret: null, mfaRecoveryCodes: [] },
+  });
+  return { status: 200, message: "Multi-factor authentication disabled", data: { mfaEnabled: false } };
+}
+
+export async function pgChangePassword(userId: string, currentSid: string | undefined, currentPassword: string, newPassword: string) {
+  const prisma = getPrismaClient()!;
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user || !verifyPasswordSync(currentPassword, user.password)) {
+    return { status: 401, message: "Current password is incorrect" };
+  }
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: userId }, data: { password: hashPasswordSync(newPassword) } }),
+    prisma.userSession.updateMany({
+      where: { userId, revokedAt: null, ...(currentSid ? { id: { not: currentSid } } : {}) },
+      data: { revokedAt: new Date() },
+    }),
+  ]);
+  return { status: 200, message: "Password changed and other sessions revoked." };
+}
+
+export async function pgGetSessions(userId: string, currentSid?: string) {
+  const prisma = getPrismaClient()!;
+  const rows = await prisma.userSession.findMany({
+    where: { userId, revokedAt: null, expiresAt: { gt: new Date() } },
+    orderBy: { createdAt: "desc" },
+  });
+  return rows.map((s) => ({
+    id: s.id,
+    userAgent: s.userAgent,
+    ipAddress: s.ipAddress,
+    createdAt: s.createdAt.toISOString(),
+    expiresAt: s.expiresAt.toISOString(),
+    isCurrent: s.id === currentSid,
+  }));
+}
+
+export async function pgRevokeSession(userId: string, sid: string) {
+  const prisma = getPrismaClient()!;
+  const existing = await prisma.userSession.findFirst({ where: { id: sid, userId } });
+  if (!existing) return false;
+  await prisma.userSession.update({ where: { id: sid }, data: { revokedAt: new Date() } });
+  return true;
+}
+
+export async function pgRevokeOtherSessions(userId: string, currentSid?: string) {
+  const prisma = getPrismaClient()!;
+  const res = await prisma.userSession.updateMany({
+    where: { userId, revokedAt: null, ...(currentSid ? { id: { not: currentSid } } : {}) },
+    data: { revokedAt: new Date() },
+  });
+  return res.count;
+}
+
+export async function pgDeleteAccountRequest(userId: string, password: string) {
+  const prisma = getPrismaClient()!;
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user || !verifyPasswordSync(password, user.password)) {
+    return { status: 401, message: "Password verification failed" };
+  }
+  await prisma.$transaction([
+    prisma.user.update({
+      where: { id: userId },
+      data: { deletionRequestedAt: new Date(), isActive: false, refreshToken: null },
+    }),
+    prisma.userSession.updateMany({
+      where: { userId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    }),
+  ]);
+  return { status: 200, message: "Account deletion requested and active sessions revoked." };
+}
+
+export async function pgUpdateProfile(userId: string, body: any) {
+  const prisma = getPrismaClient()!;
+  const data: any = {};
+  if (typeof body.firstName === "string" && body.firstName.trim()) {
+    data.firstName = body.firstName.trim();
+  }
+  if (typeof body.lastName === "string") {
+    data.lastName = body.lastName.trim();
+  }
+  if (body.phone !== undefined) {
+    data.phone = body.phone ? String(body.phone).trim() : null;
+  }
+  const updated = await prisma.user.update({
+    where: { id: userId },
+    data,
+    include: { agency: true },
+  });
+  return sanitizePgUser(updated);
+}

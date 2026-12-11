@@ -424,3 +424,509 @@ export async function pgGetAdminAnalytics() {
   };
 }
 
+const VALID_TRANSITIONS: Record<string, string[]> = {
+  PENDING: ["APPROVED", "REJECTED", "CANCELLED"],
+  APPROVED: ["ACTIVE", "CANCELLED"],
+  ACTIVE: ["COMPLETED"],
+  REJECTED: [],
+  CANCELLED: [],
+  COMPLETED: [],
+};
+
+export async function pgUpdateBookingStatus(bookingId: string, user: any, status: string, reason?: string) {
+  const prisma = getPrismaClient()!;
+  return prisma.$transaction(async (tx) => {
+    const booking = await tx.booking.findUnique({
+      where: { id: bookingId },
+      include: { vehicle: true },
+    });
+    if (!booking) return { status: 404, message: "Booking not found" };
+
+    if (user.role === "CUSTOMER") {
+      if (booking.customerId !== user.id) return { status: 403, message: "Forbidden: cannot modify another user's booking" };
+      if (status !== "CANCELLED") return { status: 403, message: "Forbidden: customers can only cancel their own bookings" };
+    } else if (user.role === "AGENCY_OWNER") {
+      if (booking.vehicle.agencyId !== user.agency?.id) return { status: 403, message: "Forbidden: booking belongs to another agency" };
+    }
+
+    const allowed = VALID_TRANSITIONS[booking.status] || [];
+    if (!allowed.includes(status)) {
+      return { status: 400, message: `Invalid status transition from ${booking.status} to ${status}` };
+    }
+    if (status === "REJECTED" && !reason) {
+      return { status: 400, message: "A rejection reason is required when declining a booking request" };
+    }
+
+    const updated = await tx.booking.update({
+      where: { id: bookingId },
+      data: {
+        status: status as any,
+        ...(status === "REJECTED" && reason ? { rejectionReason: reason } : {}),
+        ...(status === "CANCELLED" && reason ? { cancellationReason: reason } : {}),
+      },
+      include: { vehicle: true, customer: { select: SAFE_CUSTOMER_SELECT } },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        userId: user.id,
+        action: `BOOKING_${status}`,
+        entity: "BOOKING",
+        entityId: bookingId,
+        details: { bookingNumber: booking.bookingNumber, from: booking.status, to: status, reason },
+      },
+    });
+
+    return { status: 200, data: updated };
+  });
+}
+
+export async function pgHandoverBooking(bookingId: string, user: any, body: any) {
+  const prisma = getPrismaClient()!;
+  return prisma.$transaction(async (tx) => {
+    const booking = await tx.booking.findUnique({ where: { id: bookingId }, include: { vehicle: true } });
+    if (!booking) return { status: 404, message: "Booking not found" };
+    if (user.role === "AGENCY_OWNER" && booking.vehicle.agencyId !== user.agency?.id) {
+      return { status: 403, message: "Forbidden: booking belongs to another agency" };
+    }
+    if (booking.status !== "APPROVED") {
+      return { status: 400, message: `Booking must be APPROVED before handover (current: ${booking.status})` };
+    }
+
+    const handoverData = {
+      odometerKm: Number(body.odometerKm) || 12000,
+      fuelPercent: Number(body.fuelPercent) || 100,
+      otpVerified: true,
+      handedOverAt: new Date().toISOString(),
+      notes: body.notes || "Vehicle handed over in clean condition.",
+      dlVerified: body.dlVerified !== undefined ? Boolean(body.dlVerified) : true,
+    };
+
+    const updated = await tx.booking.update({
+      where: { id: bookingId },
+      data: { status: "ACTIVE", handoverData },
+      include: { vehicle: true, customer: { select: SAFE_CUSTOMER_SELECT } },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        userId: user.id,
+        action: "HANDOVER_COMPLETED",
+        entity: "BOOKING",
+        entityId: bookingId,
+        details: handoverData,
+      },
+    });
+
+    return { status: 200, data: updated };
+  });
+}
+
+export async function pgReturnBooking(bookingId: string, user: any, body: any) {
+  const prisma = getPrismaClient()!;
+  return prisma.$transaction(async (tx) => {
+    const booking = await tx.booking.findUnique({ where: { id: bookingId }, include: { vehicle: true } });
+    if (!booking) return { status: 404, message: "Booking not found" };
+    if (user.role === "AGENCY_OWNER" && booking.vehicle.agencyId !== user.agency?.id) {
+      return { status: 403, message: "Forbidden: booking belongs to another agency" };
+    }
+    if (booking.status !== "ACTIVE") {
+      return { status: 400, message: `Booking must be ACTIVE before return inspection (current: ${booking.status})` };
+    }
+
+    const fuelPenalty = Number(body.fuelPenaltyFee) || 0;
+    const damageFee = Number(body.damageFee) || 0;
+    const lateFee = Number(body.lateFee) || 0;
+    const deposit = Number(booking.securityDeposit);
+    const netRefund = Math.max(0, deposit - fuelPenalty - damageFee - lateFee);
+
+    const returnInspection = {
+      odometerKm: Number(body.odometerKm) || 12200,
+      fuelPercent: Number(body.fuelPercent) || 100,
+      returnedAt: new Date().toISOString(),
+      fuelPenaltyFee: fuelPenalty,
+      damageFee,
+      lateFee,
+      depositRefunded: body.depositRefunded !== undefined ? Number(body.depositRefunded) : netRefund,
+      notes: body.notes || "Return inspection cleared.",
+    };
+
+    const updated = await tx.booking.update({
+      where: { id: bookingId },
+      data: { status: "COMPLETED", returnInspection },
+      include: { vehicle: true, customer: { select: SAFE_CUSTOMER_SELECT } },
+    });
+
+    await tx.vehicle.update({
+      where: { id: booking.vehicleId },
+      data: { status: "AVAILABLE" },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        userId: user.id,
+        action: "RETURN_COMPLETED_DEPOSIT_SETTLED",
+        entity: "BOOKING",
+        entityId: bookingId,
+        details: returnInspection,
+      },
+    });
+
+    return { status: 200, data: updated };
+  });
+}
+
+export async function pgCreateVehicle(user: any, body: any) {
+  const prisma = getPrismaClient()!;
+  const agencyId = user.agency?.id;
+  if (!agencyId && user.role !== "ADMIN") {
+    return { status: 403, message: "Agency profile required to list vehicles" };
+  }
+  const targetAgencyId = agencyId || body.agencyId;
+  if (!targetAgencyId) {
+    return { status: 400, message: "agencyId is required" };
+  }
+
+  const created = await prisma.vehicle.create({
+    data: {
+      agencyId: targetAgencyId,
+      vehicleNumber: body.vehicleNumber || `KA-03-${Math.floor(1000 + Math.random() * 9000)}`,
+      brand: body.brand,
+      model: body.model,
+      year: parseInt(body.year, 10) || 2024,
+      type: body.type,
+      category: body.category || "SEDAN",
+      fuelType: body.fuelType,
+      transmission: body.transmission,
+      seatingCapacity: parseInt(body.seatingCapacity, 10) || 4,
+      mileage: body.mileage || "18 km/l",
+      description: body.description || "",
+      features: Array.isArray(body.features) ? body.features : ["Air Conditioning", "Bluetooth"],
+      status: "AVAILABLE",
+      approvalStatus: "PENDING",
+      pricing: {
+        create: {
+          dailyRate: parseFloat(body.pricing?.dailyRate || body.dailyRate || 1500),
+          weeklyRate: parseFloat(body.pricing?.weeklyRate || body.weeklyRate || 9000),
+          monthlyRate: parseFloat(body.pricing?.monthlyRate || body.monthlyRate || 32000),
+          securityDeposit: parseFloat(body.pricing?.securityDeposit || body.securityDeposit || 5000),
+          lateFeePerHour: parseFloat(body.pricing?.lateFeePerHour || 250),
+          currency: "INR",
+        },
+      },
+      images: {
+        create: body.images?.length
+          ? body.images.map((img: any, idx: number) => ({
+              url: img.url || img,
+              isPrimary: idx === 0,
+            }))
+          : [
+              {
+                url: "https://images.unsplash.com/photo-1549399542-7e3f8b79c341?auto=format&fit=crop&w=1200&q=80",
+                isPrimary: true,
+                caption: "Front view",
+              },
+            ],
+      },
+    },
+    include: { pricing: true, images: true, agency: true },
+  });
+
+  return { status: 201, data: created };
+}
+
+export async function pgUpdateVehicleStatus(vehicleId: string, user: any, status: string) {
+  const prisma = getPrismaClient()!;
+  const vehicle = await prisma.vehicle.findFirst({ where: { id: vehicleId, isDeleted: false } });
+  if (!vehicle) return { status: 404, message: "Vehicle not found" };
+  if (user.role === "AGENCY_OWNER" && vehicle.agencyId !== user.agency?.id) {
+    return { status: 403, message: "Forbidden: cannot modify another agency's vehicle" };
+  }
+  const updated = await prisma.vehicle.update({
+    where: { id: vehicleId },
+    data: { status: status as any },
+    include: { pricing: true, images: true, agency: true },
+  });
+  return { status: 200, data: updated };
+}
+
+export async function pgApproveVehicle(vehicleId: string, adminUser: any, body: any) {
+  const prisma = getPrismaClient()!;
+  const vehicle = await prisma.vehicle.findUnique({ where: { id: vehicleId } });
+  if (!vehicle) return { status: 404, message: "Vehicle not found" };
+  const approvalStatus = body.approvalStatus || (body.isApproved ? "APPROVED" : "REJECTED");
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const v = await tx.vehicle.update({
+      where: { id: vehicleId },
+      data: {
+        approvalStatus: approvalStatus as any,
+        ...(body.rejectionReason ? { rejectionReason: body.rejectionReason } : {}),
+      },
+    });
+    await tx.auditLog.create({
+      data: {
+        userId: adminUser.id,
+        action: approvalStatus === "APPROVED" ? "VEHICLE_APPROVED" : "VEHICLE_REJECTED",
+        entity: "VEHICLE",
+        entityId: vehicleId,
+        details: { brand: vehicle.brand, model: vehicle.model, reason: body.rejectionReason || null },
+      },
+    });
+    return v;
+  });
+
+  return { status: 200, data: updated };
+}
+
+export async function pgCreateMaintenance(vehicleId: string, user: any, body: any) {
+  const prisma = getPrismaClient()!;
+  const vehicle = await prisma.vehicle.findFirst({ where: { id: vehicleId, isDeleted: false } });
+  if (!vehicle) return { status: 404, message: "Vehicle not found" };
+  if (user.role === "AGENCY_OWNER" && vehicle.agencyId !== user.agency?.id) {
+    return { status: 403, message: "Forbidden: cannot manage another agency's vehicle" };
+  }
+
+  const block = await prisma.$transaction(async (tx) => {
+    await tx.vehicle.update({ where: { id: vehicleId }, data: { status: "MAINTENANCE" } });
+    const created = await tx.maintenanceBlock.create({
+      data: {
+        vehicleId,
+        startDate: new Date(body.startDate || Date.now()),
+        endDate: new Date(body.endDate || Date.now() + 86400000 * 3),
+        reason: body.reason || "Routine servicing",
+        cost: body.cost ? Number(body.cost) : null,
+        serviceCenter: body.serviceCenter || "Authorized Service Center",
+        status: "IN_PROGRESS",
+      },
+    });
+    await tx.auditLog.create({
+      data: {
+        userId: user.id,
+        action: "MAINTENANCE_SCHEDULED",
+        entity: "VEHICLE",
+        entityId: vehicleId,
+        details: { reason: created.reason, startDate: created.startDate, endDate: created.endDate },
+      },
+    });
+    return created;
+  });
+
+  return { status: 201, data: block };
+}
+
+export async function pgDeleteMaintenance(vehicleId: string, blockId: string, user: any) {
+  const prisma = getPrismaClient()!;
+  const vehicle = await prisma.vehicle.findUnique({ where: { id: vehicleId } });
+  if (!vehicle) return { status: 404, message: "Vehicle not found" };
+  if (user.role === "AGENCY_OWNER" && vehicle.agencyId !== user.agency?.id) {
+    return { status: 403, message: "Forbidden: cannot manage another agency's maintenance" };
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.maintenanceBlock.deleteMany({ where: { id: blockId, vehicleId } });
+    const remaining = await tx.maintenanceBlock.count({
+      where: { vehicleId, status: { in: ["SCHEDULED", "IN_PROGRESS"] } },
+    });
+    if (remaining === 0) {
+      await tx.vehicle.update({ where: { id: vehicleId }, data: { status: "AVAILABLE" } });
+    }
+    await tx.auditLog.create({
+      data: {
+        userId: user.id,
+        action: "MAINTENANCE_COMPLETED_EARLY",
+        entity: "VEHICLE",
+        entityId: vehicleId,
+        details: { blockId },
+      },
+    });
+  });
+
+  return { status: 200 };
+}
+
+export async function pgGetAgencyDashboard(user: any) {
+  const prisma = getPrismaClient()!;
+  const whereVeh = user.role === "ADMIN" ? { isDeleted: false } : { isDeleted: false, agencyId: user.agency?.id || "__none__" };
+  const [vehicles, bookings] = await Promise.all([
+    prisma.vehicle.findMany({ where: whereVeh }),
+    prisma.booking.findMany({
+      where: user.role === "ADMIN" ? undefined : { vehicle: { agencyId: user.agency?.id || "__none__" } },
+      include: { vehicle: true, customer: { select: SAFE_CUSTOMER_SELECT } },
+      orderBy: { createdAt: "desc" },
+    }),
+  ]);
+
+  const activeRentals = bookings.filter((b) => b.status === "ACTIVE").length;
+  const totalRevenue = bookings
+    .filter((b) => ["ACTIVE", "COMPLETED"].includes(b.status))
+    .reduce((sum, b) => sum + Number(b.totalAmount), 0);
+
+  return {
+    totalVehicles: vehicles.length,
+    availableVehicles: vehicles.filter((v) => v.status === "AVAILABLE" && v.approvalStatus === "APPROVED").length,
+    pendingBookings: bookings.filter((b) => b.status === "PENDING").length,
+    activeRentals,
+    totalRevenue,
+    utilizationRate: vehicles.length > 0 ? Math.round((activeRentals / vehicles.length) * 100) : 0,
+    recentBookings: bookings.slice(0, 5),
+  };
+}
+
+export async function pgGetAgencyVehicles(user: any) {
+  const prisma = getPrismaClient()!;
+  return prisma.vehicle.findMany({
+    where: user.role === "ADMIN" ? { isDeleted: false } : { isDeleted: false, agencyId: user.agency?.id || "__none__" },
+    include: { pricing: true, images: true, agency: true },
+    orderBy: { createdAt: "desc" },
+  });
+}
+
+export async function pgGetAgencyMaintenance(user: any) {
+  const prisma = getPrismaClient()!;
+  return prisma.maintenanceBlock.findMany({
+    where: user.role === "ADMIN" ? undefined : { vehicle: { agencyId: user.agency?.id || "__none__" } },
+    include: { vehicle: true },
+    orderBy: { createdAt: "desc" },
+  });
+}
+
+export async function pgGetAdminUsers(searchParams: URLSearchParams) {
+  const prisma = getPrismaClient()!;
+  const role = searchParams.get("role");
+  const search = searchParams.get("search");
+  const where: any = {};
+  if (role && role !== "ALL") where.role = role;
+  if (search) {
+    where.OR = [
+      { email: { contains: search, mode: "insensitive" } },
+      { firstName: { contains: search, mode: "insensitive" } },
+      { lastName: { contains: search, mode: "insensitive" } },
+    ];
+  }
+  return prisma.user.findMany({
+    where,
+    select: {
+      id: true,
+      email: true,
+      firstName: true,
+      lastName: true,
+      phone: true,
+      role: true,
+      isActive: true,
+      emailVerified: true,
+      mfaEnabled: true,
+      createdAt: true,
+      agency: { select: { id: true, name: true, city: true, isApproved: true } },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+}
+
+export async function pgGetAdminAgencies() {
+  const prisma = getPrismaClient()!;
+  return prisma.agency.findMany({ orderBy: { createdAt: "desc" } });
+}
+
+export async function pgGetAdminVehicles() {
+  const prisma = getPrismaClient()!;
+  return prisma.vehicle.findMany({
+    where: { isDeleted: false },
+    include: { pricing: true, images: true, agency: true },
+    orderBy: { createdAt: "desc" },
+  });
+}
+
+export async function pgGetAuditLogs() {
+  const prisma = getPrismaClient()!;
+  const logs = await prisma.auditLog.findMany({
+    include: { user: { select: { firstName: true, lastName: true, role: true } } },
+    orderBy: { createdAt: "desc" },
+    take: 100,
+  });
+  return logs.map((l) => ({
+    id: l.id,
+    timestamp: l.createdAt.toISOString(),
+    actorName: l.user ? `${l.user.firstName} ${l.user.lastName}` : "System",
+    actorRole: l.user?.role || "SYSTEM",
+    action: l.action,
+    targetType: l.entity,
+    targetId: l.entityId || "",
+    details: typeof l.details === "string" ? l.details : JSON.stringify(l.details || {}),
+  }));
+}
+
+export async function pgToggleUserStatus(userId: string, adminUser: any, isActive?: boolean) {
+  const prisma = getPrismaClient()!;
+  const target = await prisma.user.findUnique({ where: { id: userId } });
+  if (!target) return null;
+  const nextActive = isActive !== undefined ? Boolean(isActive) : !target.isActive;
+
+  return prisma.$transaction(async (tx) => {
+    const updated = await tx.user.update({
+      where: { id: userId },
+      data: { isActive: nextActive, ...(nextActive ? {} : { refreshToken: null }) },
+    });
+    if (!nextActive) {
+      await tx.userSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
+    }
+    await tx.auditLog.create({
+      data: {
+        userId: adminUser.id,
+        action: nextActive ? "USER_ACTIVATED" : "USER_DEACTIVATED",
+        entity: "USER",
+        entityId: userId,
+        details: { email: target.email },
+      },
+    });
+    return updated;
+  });
+}
+
+export async function pgToggleAgencyApproval(agencyId: string, adminUser: any, isApproved: boolean) {
+  const prisma = getPrismaClient()!;
+  const agency = await prisma.agency.findUnique({ where: { id: agencyId } });
+  if (!agency) return null;
+
+  return prisma.$transaction(async (tx) => {
+    const updated = await tx.agency.update({ where: { id: agencyId }, data: { isApproved: Boolean(isApproved) } });
+    await tx.auditLog.create({
+      data: {
+        userId: adminUser.id,
+        action: isApproved ? "AGENCY_VERIFIED" : "AGENCY_SUSPENDED",
+        entity: "AGENCY",
+        entityId: agencyId,
+        details: { name: agency.name, city: agency.city },
+      },
+    });
+    return updated;
+  });
+}
+
+export async function pgOverrideBooking(bookingId: string, adminUser: any, body: any) {
+  const prisma = getPrismaClient()!;
+  const booking = await prisma.booking.findUnique({ where: { id: bookingId } });
+  if (!booking) return null;
+
+  return prisma.$transaction(async (tx) => {
+    const updated = await tx.booking.update({
+      where: { id: bookingId },
+      data: {
+        status: (body.status || booking.status) as any,
+        paymentStatus: (body.paymentStatus || booking.paymentStatus) as any,
+      },
+    });
+    await tx.auditLog.create({
+      data: {
+        userId: adminUser.id,
+        action: "BOOKING_STATUS_OVERRIDE",
+        entity: "BOOKING",
+        entityId: bookingId,
+        details: { from: booking.status, to: updated.status, reason: body.reason || "Admin override" },
+      },
+    });
+    return updated;
+  });
+}
+
+
