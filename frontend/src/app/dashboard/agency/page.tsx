@@ -692,7 +692,7 @@ export default function AgencyDashboardPage() {
 
                     {b.notes && (
                       <div className="text-xs text-gray-600 italic bg-gray-50 dark:bg-gray-800/80 p-2.5 rounded-xl border border-gray-100 dark:border-gray-800">
-                        Customer Request Note: "{b.notes}"
+                        Customer Request Note: &ldquo;{b.notes}&rdquo;
                       </div>
                     )}
                   </div>

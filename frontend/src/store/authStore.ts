@@ -8,7 +8,7 @@ interface AuthState {
   isLoading: boolean;
   isInitialized: boolean;
   error: string | null;
-  login: (email: string, pass: string) => Promise<User>;
+  login: (email: string, pass: string, mfaCode?: string) => Promise<User>;
   register: (payload: any) => Promise<User>;
   logout: () => Promise<void>;
   initializeAuth: () => void;
@@ -48,7 +48,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  login: async (email: string, pass: string) => {
+  login: async (email: string, pass: string, mfaCode?: string) => {
     set({ isLoading: true, error: null });
     try {
       const res = await apiRequest<{
@@ -58,7 +58,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }>("/auth/login", {
         method: "POST",
         requiresAuth: false,
-        body: JSON.stringify({ email, password: pass }),
+        body: JSON.stringify({ email, password: pass, ...(mfaCode ? { mfaCode } : {}) }),
       });
 
       if (typeof window !== "undefined") {

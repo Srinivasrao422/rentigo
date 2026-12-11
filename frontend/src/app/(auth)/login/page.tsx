@@ -30,6 +30,8 @@ export default function LoginPage() {
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [mfaCode, setMfaCode] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const [bookingReturn, setBookingReturn] = useState<string | null>(null);
@@ -60,12 +62,18 @@ export default function LoginPage() {
     setError(null);
 
     try {
-      const user = await login(email, password);
+      const user = await login(email, password, mfaRequired ? mfaCode : undefined);
       toast.success(`Welcome back, ${user.firstName}!`);
 
       finishSignIn(user.role);
     } catch (err: any) {
-      setError(err.message || "Invalid credentials");
+      const msg = err.message || "Invalid credentials";
+      if (msg.toLowerCase().includes("multi-factor")) {
+        setMfaRequired(true);
+        setError("Enter your 6-digit authenticator code or a single-use recovery code.");
+      } else {
+        setError(msg);
+      }
     }
   };
 
@@ -186,6 +194,23 @@ export default function LoginPage() {
               </div>
             </div>
 
+            {mfaRequired && (
+              <div>
+                <label htmlFor="login-mfa" className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">
+                  Authenticator / Recovery Code
+                </label>
+                <input
+                  id="login-mfa"
+                  type="text"
+                  required
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value)}
+                  placeholder="6-digit TOTP or XXXX-XXXX recovery code"
+                  className="w-full rounded-xl border border-gray-300 bg-white py-2.5 px-3 text-xs font-mono text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-700 dark:bg-gray-800 dark:text-white"
+                />
+              </div>
+            )}
+
             <Button
               type="submit"
               isLoading={isLoading}
@@ -198,7 +223,7 @@ export default function LoginPage() {
           </form>
 
           <div className="mt-6 border-t border-gray-100 pt-4 text-center text-xs text-gray-500 dark:border-gray-800">
-            Don't have an account yet?{" "}
+            Don&apos;t have an account yet?{" "}
             <Link
               href="/register"
               className="font-bold text-blue-600 hover:underline dark:text-blue-400"

@@ -89,26 +89,41 @@ enum MaintenanceStatus {
 }
 
 model User {
-  id           String    @id @default(uuid())
-  email        String    @unique
-  password     String
-  firstName    String
-  lastName     String
-  phone        String?
-  avatarUrl    String?
-  role         UserRole  @default(CUSTOMER)
-  isActive     Boolean   @default(true)
-  refreshToken String?   @db.Text
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  id                     String    @id @default(uuid())
+  email                  String    @unique
+  password               String
+  firstName              String
+  lastName               String
+  phone                  String?
+  avatarUrl              String?
+  role                   UserRole  @default(CUSTOMER)
+  isActive               Boolean   @default(true)
+  emailVerified          Boolean   @default(false)
+  emailVerifiedAt        DateTime?
+  emailVerifyTokenHash   String?
+  emailVerifyExpiresAt   DateTime?
+  emailVerifyResentAt    DateTime?
+  mfaEnabled             Boolean   @default(false)
+  mfaSecret              String?
+  mfaRecoveryCodes       String[]
+  passwordResetTokenHash String?
+  passwordResetExpiresAt DateTime?
+  deletionRequestedAt    DateTime?
+  refreshToken           String?   @db.Text
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
 
-  agency       Agency?
-  bookings     Booking[]
-  reviews      Review[]
-  auditLogs    AuditLog[]
+  agency                 Agency?
+  bookings               Booking[]
+  reviews                Review[]
+  auditLogs              AuditLog[]
+  sessions               UserSession[]
+  savedVehicles          SavedVehicle[]
+  notifications          Notification[]
 
   @@index([role])
   @@index([isActive])
+  @@index([emailVerified])
 }
 
 model Agency {
@@ -124,6 +139,7 @@ model Agency {
   contactPhone String
   contactEmail String
   logoUrl      String?
+  gstin        String?
   isApproved   Boolean   @default(true)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -221,6 +237,14 @@ model Booking {
   pickupLocation     String
   dropoffLocation    String
   notes              String?
+  deliveryFee        Decimal       @default(0.00) @db.Decimal(10, 2)
+  isDelivery         Boolean       @default(false)
+  paymentMethod      String?
+  dlNumber           String?
+  whatsappNumber     String?
+  gstAmount          Decimal       @default(0.00) @db.Decimal(10, 2)
+  handoverData       Json?
+  returnInspection   Json?
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
 
@@ -278,4 +302,43 @@ model AuditLog {
   @@index([userId])
   @@index([action])
   @@index([entity])
+}
+
+model UserSession {
+  id               String    @id @default(uuid())
+  userId           String
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshTokenHash String
+  userAgent        String?
+  ipAddress        String?
+  revokedAt        DateTime?
+  expiresAt        DateTime
+  createdAt        DateTime  @default(now())
+
+  @@index([userId])
+  @@index([refreshTokenHash])
+}
+
+model SavedVehicle {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vehicleId String
+  createdAt DateTime @default(now())
+
+  @@unique([userId, vehicleId])
+  @@index([userId])
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  message   String   @db.Text
+  type      String   @default("INFO")
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, isRead])
 }

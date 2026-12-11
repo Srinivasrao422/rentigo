@@ -404,7 +404,7 @@ function VehicleDetails() {
                     </div>
                     {r.comment && (
                       <p className="text-xs text-gray-600 dark:text-gray-300">
-                        "{r.comment}"
+                        &ldquo;{r.comment}&rdquo;
                       </p>
                     )}
                   </div>

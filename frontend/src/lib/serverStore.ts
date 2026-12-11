@@ -153,8 +153,16 @@ export interface StoreUser {
   email: string;
   passwordHash: string;
   refreshToken?: string | null;
+  emailVerified?: boolean;
+  emailVerifiedAt?: string | null;
+  emailVerifyTokenHash?: string | null;
+  emailVerifyExpiresAt?: number | null;
+  emailVerifyResentAt?: number | null;
   mfaEnabled?: boolean;
   mfaSecret?: string | null;
+  pendingMfaSecret?: string | null;
+  mfaRecoveryCodes?: string[];
+  deletionRequestedAt?: string | null;
   firstName: string;
   lastName: string;
   phone: string | null;
@@ -167,6 +175,27 @@ export interface StoreUser {
     name: string;
     city: string;
   };
+}
+
+export interface StoreUserSession {
+  id: string;
+  userId: string;
+  refreshTokenHash: string;
+  userAgent: string;
+  ipAddress: string;
+  revokedAt: string | null;
+  expiresAt: number;
+  createdAt: string;
+}
+
+export interface StoreNotification {
+  id: string;
+  userId: string;
+  title: string;
+  message: string;
+  type: string;
+  isRead: boolean;
+  createdAt: string;
 }
 
 export const INITIAL_AGENCIES: StoreAgency[] = [
@@ -1127,6 +1156,8 @@ class MemoryStore {
   public recentErrors: Array<{ timestamp: string; path: string; message: string }> = [];
   public activeBookingLocks: Set<string> = new Set();
   public savedVehiclesByUser: Record<string, string[]> = {};
+  public sessions: StoreUserSession[] = [];
+  public notifications: StoreNotification[] = [];
 }
 
 declare global {

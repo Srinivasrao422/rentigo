@@ -42,11 +42,18 @@ export default function CustomerBookingsPage() {
   const [activeTab, setActiveTab] = useState<string>("ALL");
   const [isLoading, setIsLoading] = useState(true);
 
-  // Profile form state
+  // Profile & Security form state
   const [profileFirst, setProfileFirst] = useState("");
   const [profileLast, setProfileLast] = useState("");
   const [profilePhone, setProfilePhone] = useState("");
   const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const [sessions, setSessions] = useState<any[]>([]);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [isChangingPw, setIsChangingPw] = useState(false);
+  const [mfaSetupData, setMfaSetupData] = useState<{ secret: string; otpauthUrl: string; recoveryCodes: string[] } | null>(null);
+  const [mfaVerifyCode, setMfaVerifyCode] = useState("");
+  const [deletePassword, setDeletePassword] = useState("");
 
   // Review modal state
   const [reviewBooking, setReviewBooking] = useState<Booking | null>(null);
@@ -69,7 +76,8 @@ export default function CustomerBookingsPage() {
     Promise.allSettled([
       apiRequest<Booking[]>("/bookings/customer", { requiresAuth: true }),
       apiRequest<Vehicle[]>("/customer/saved-vehicles", { requiresAuth: true }),
-    ]).then(([bkRes, savedRes]) => {
+      apiRequest<any[]>("/auth/sessions", { requiresAuth: true }),
+    ]).then(([bkRes, savedRes, sessRes]) => {
       if (bkRes.status === "fulfilled") {
         setBookings(Array.isArray(bkRes.value) ? bkRes.value : []);
       } else {
@@ -77,6 +85,9 @@ export default function CustomerBookingsPage() {
       }
       if (savedRes.status === "fulfilled") {
         setSavedVehicles(Array.isArray(savedRes.value) ? savedRes.value : []);
+      }
+      if (sessRes.status === "fulfilled") {
+        setSessions(Array.isArray(sessRes.value) ? sessRes.value : []);
       }
       setIsLoading(false);
     });
@@ -297,57 +308,286 @@ export default function CustomerBookingsPage() {
       )}
 
       {hubSection === "PROFILE" && (
-        <div className="max-w-lg rounded-2xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-900 mb-8">
-          <h2 className="text-base font-bold text-gray-900 dark:text-white mb-4">Account Profile</h2>
-          <form onSubmit={handleSaveProfile} className="space-y-4 text-xs">
-            <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+          {/* Account Profile & Email Verification */}
+          <div className="rounded-2xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-900 space-y-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-gray-900 dark:text-white">Account Profile</h2>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                  (user as any)?.emailVerified
+                    ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                    : "bg-amber-50 text-amber-700 border border-amber-200"
+                }`}
+              >
+                {(user as any)?.emailVerified ? "Email Verified" : "Email Unverified"}
+              </span>
+            </div>
+
+            {!(user as any)?.emailVerified && (
+              <div className="rounded-xl bg-amber-50/70 border border-amber-200 p-3 text-xs text-amber-900 flex items-center justify-between gap-2">
+                <span>Verify your email address to secure your account.</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      const res = await apiRequest<{ message?: string }>("/auth/resend-verification", {
+                        method: "POST",
+                        requiresAuth: true,
+                      });
+                      toast.success(res?.message || "Verification requested");
+                    } catch (err: any) {
+                      toast.error(err.message || "Unable to resend");
+                    }
+                  }}
+                >
+                  Resend Email
+                </Button>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveProfile} className="space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="prof-first" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">First Name</label>
+                  <input
+                    id="prof-first"
+                    type="text"
+                    required
+                    value={profileFirst}
+                    onChange={(e) => setProfileFirst(e.target.value)}
+                    className="w-full rounded-lg border border-gray-300 p-2.5 dark:bg-gray-800 dark:border-gray-700"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="prof-last" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">Last Name</label>
+                  <input
+                    id="prof-last"
+                    type="text"
+                    value={profileLast}
+                    onChange={(e) => setProfileLast(e.target.value)}
+                    className="w-full rounded-lg border border-gray-300 p-2.5 dark:bg-gray-800 dark:border-gray-700"
+                  />
+                </div>
+              </div>
               <div>
-                <label htmlFor="prof-first" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">First Name</label>
+                <label htmlFor="prof-email" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">Email (read-only)</label>
                 <input
-                  id="prof-first"
-                  type="text"
+                  id="prof-email"
+                  type="email"
+                  disabled
+                  value={user?.email || ""}
+                  className="w-full rounded-lg border border-gray-200 bg-gray-100 p-2.5 text-gray-500 dark:bg-gray-800/50 dark:border-gray-700"
+                />
+              </div>
+              <div>
+                <label htmlFor="prof-phone" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">Phone Number</label>
+                <input
+                  id="prof-phone"
+                  type="tel"
+                  value={profilePhone}
+                  onChange={(e) => setProfilePhone(e.target.value)}
+                  placeholder="+91 98765 43210"
+                  className="w-full rounded-lg border border-gray-300 p-2.5 dark:bg-gray-800 dark:border-gray-700"
+                />
+              </div>
+              <Button type="submit" isLoading={isSavingProfile} className="font-bold">
+                Save Profile Changes
+              </Button>
+            </form>
+
+            {/* Change Password */}
+            <div className="border-t border-gray-100 pt-4 dark:border-gray-800">
+              <h3 className="text-sm font-bold text-gray-900 dark:text-white mb-3">Change Password</h3>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setIsChangingPw(true);
+                  try {
+                    await apiRequest("/auth/change-password", {
+                      method: "POST",
+                      requiresAuth: true,
+                      body: JSON.stringify({ currentPassword, newPassword }),
+                    });
+                    toast.success("Password updated and other sessions revoked.");
+                    setCurrentPassword("");
+                    setNewPassword("");
+                    fetchBookings();
+                  } catch (err: any) {
+                    toast.error(err.message || "Failed to change password");
+                  } finally {
+                    setIsChangingPw(false);
+                  }
+                }}
+                className="space-y-3 text-xs"
+              >
+                <input
+                  type="password"
                   required
-                  value={profileFirst}
-                  onChange={(e) => setProfileFirst(e.target.value)}
+                  placeholder="Current password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
                   className="w-full rounded-lg border border-gray-300 p-2.5 dark:bg-gray-800 dark:border-gray-700"
                 />
-              </div>
-              <div>
-                <label htmlFor="prof-last" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">Last Name</label>
                 <input
-                  id="prof-last"
-                  type="text"
-                  value={profileLast}
-                  onChange={(e) => setProfileLast(e.target.value)}
+                  type="password"
+                  required
+                  minLength={8}
+                  placeholder="New password (min 8 characters)"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
                   className="w-full rounded-lg border border-gray-300 p-2.5 dark:bg-gray-800 dark:border-gray-700"
                 />
+                <Button type="submit" variant="outline" isLoading={isChangingPw} className="font-bold">
+                  Update Password
+                </Button>
+              </form>
+            </div>
+          </div>
+
+          {/* MFA, Active Sessions & Account Deletion */}
+          <div className="space-y-6">
+            {/* Two-Factor Authentication (TOTP) */}
+            <div className="rounded-2xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-900 space-y-3 text-xs">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold text-gray-900 dark:text-white">Two-Factor Authentication (TOTP)</h2>
+                <span className="font-bold text-blue-600">{(user as any)?.mfaEnabled ? "Enabled" : "Not Enabled"}</span>
+              </div>
+
+              {!mfaSetupData ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      const data = await apiRequest<any>("/auth/mfa/setup", { method: "POST", requiresAuth: true });
+                      setMfaSetupData(data);
+                    } catch (err: any) {
+                      toast.error(err.message || "Failed to start MFA setup");
+                    }
+                  }}
+                >
+                  {(user as any)?.mfaEnabled ? "Rotate Authenticator Secret" : "Set Up Authenticator App"}
+                </Button>
+              ) : (
+                <div className="space-y-3 rounded-xl bg-gray-50 p-4 dark:bg-gray-800/60">
+                  <div>
+                    <div className="font-bold text-gray-900 dark:text-white">Manual Secret Key:</div>
+                    <code className="block mt-1 font-mono bg-white p-2 rounded border text-[11px] break-all dark:bg-gray-900">{mfaSetupData.secret}</code>
+                  </div>
+                  <div>
+                    <div className="font-bold text-gray-900 dark:text-white">Save Single-Use Recovery Codes:</div>
+                    <div className="mt-1 grid grid-cols-2 gap-1 font-mono text-[11px]">
+                      {mfaSetupData.recoveryCodes.map((rc) => (
+                        <span key={rc} className="bg-white px-2 py-1 rounded border dark:bg-gray-900">{rc}</span>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      maxLength={6}
+                      placeholder="6-digit code"
+                      value={mfaVerifyCode}
+                      onChange={(e) => setMfaVerifyCode(e.target.value)}
+                      className="flex-1 rounded-lg border border-gray-300 p-2 font-mono dark:bg-gray-900 dark:border-gray-700"
+                    />
+                    <Button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await apiRequest("/auth/mfa/verify", {
+                            method: "POST",
+                            requiresAuth: true,
+                            body: JSON.stringify({ code: mfaVerifyCode }),
+                          });
+                          toast.success("MFA enabled!");
+                          setMfaSetupData(null);
+                          setMfaVerifyCode("");
+                        } catch (err: any) {
+                          toast.error(err.message || "Invalid TOTP code");
+                        }
+                      }}
+                    >
+                      Verify &amp; Enable
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Active Sessions */}
+            <div className="rounded-2xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-900 space-y-3 text-xs">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold text-gray-900 dark:text-white">Active Sessions ({sessions.length})</h2>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      await apiRequest("/auth/sessions/revoke-others", { method: "POST", requiresAuth: true });
+                      toast.success("Other sessions revoked");
+                      fetchBookings();
+                    } catch (err: any) {
+                      toast.error(err.message || "Failed to revoke sessions");
+                    }
+                  }}
+                >
+                  Log Out Other Sessions
+                </Button>
+              </div>
+              <div className="space-y-2">
+                {sessions.map((s) => (
+                  <div key={s.id} className="flex items-center justify-between rounded-xl bg-gray-50 p-3 dark:bg-gray-800/60">
+                    <div className="min-w-0 pr-2">
+                      <div className="font-semibold text-gray-900 dark:text-white truncate">
+                        {s.userAgent} {s.isCurrent ? "(Current)" : ""}
+                      </div>
+                      <div className="text-[11px] text-gray-500">IP: {s.ipAddress}</div>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
-            <div>
-              <label htmlFor="prof-email" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">Email (read-only)</label>
-              <input
-                id="prof-email"
-                type="email"
-                disabled
-                value={user?.email || ""}
-                className="w-full rounded-lg border border-gray-200 bg-gray-100 p-2.5 text-gray-500 dark:bg-gray-800/50 dark:border-gray-700"
-              />
+
+            {/* Account Deletion Request */}
+            <div className="rounded-2xl border border-red-200/80 bg-white p-6 dark:border-red-900/50 dark:bg-gray-900 space-y-3 text-xs">
+              <h2 className="text-sm font-bold text-red-700 dark:text-red-400">Request Account Deletion</h2>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  try {
+                    await apiRequest("/auth/account/delete-request", {
+                      method: "POST",
+                      requiresAuth: true,
+                      body: JSON.stringify({ password: deletePassword }),
+                    });
+                    toast.success("Account deletion requested. Logging out.");
+                    await useAuthStore.getState().logout();
+                    router.push("/");
+                  } catch (err: any) {
+                    toast.error(err.message || "Password verification failed");
+                  }
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  type="password"
+                  required
+                  placeholder="Confirm current password"
+                  value={deletePassword}
+                  onChange={(e) => setDeletePassword(e.target.value)}
+                  className="flex-1 rounded-lg border border-gray-300 p-2 dark:bg-gray-800 dark:border-gray-700"
+                />
+                <Button type="submit" variant="destructive" size="sm">
+                  Delete Account
+                </Button>
+              </form>
             </div>
-            <div>
-              <label htmlFor="prof-phone" className="block font-semibold text-gray-700 dark:text-gray-300 mb-1">Phone Number</label>
-              <input
-                id="prof-phone"
-                type="tel"
-                value={profilePhone}
-                onChange={(e) => setProfilePhone(e.target.value)}
-                placeholder="+91 98765 43210"
-                className="w-full rounded-lg border border-gray-300 p-2.5 dark:bg-gray-800 dark:border-gray-700"
-              />
-            </div>
-            <Button type="submit" isLoading={isSavingProfile} className="font-bold">
-              Save Profile Changes
-            </Button>
-          </form>
+          </div>
         </div>
       )}
 

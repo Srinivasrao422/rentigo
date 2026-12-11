@@ -1,6 +1,16 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { serverStore, StoreVehicle, StoreBooking, StoreUser } from "@/lib/serverStore";
+import { checkDatabaseReady } from "@/lib/prisma";
+import { ensureDatabaseGate, pgGetVehicles, pgGetVehicleById } from "@/lib/prismaDb";
+import {
+  generateBase32Secret,
+  verifyTotpCode,
+  buildOtpAuthUrl,
+  generateRecoveryCodes,
+  hashTokenSha256,
+} from "@/lib/totp";
+import { sendVerificationEmail, sendPasswordResetEmail } from "@/lib/emailService";
 import {
   authenticateRequest,
   requireRoles,
@@ -342,17 +352,73 @@ export async function GET(
   const path = route.join("/");
   const { searchParams } = new URL(request.url);
 
-  // 1. Health check (public)
+  // 1. Health check (public, real DB readiness probe)
   if (path === "health") {
+    const dbStatus = await checkDatabaseReady();
+    const mustRequireDb = process.env.VERCEL === "1" || process.env.REQUIRE_POSTGRES === "true";
     const snapshot = getHealthSnapshot(startMs);
-    return jsonResponse(snapshot, 200, startMs, path);
+
+    if (mustRequireDb && !dbStatus.connected) {
+      return jsonResponse(
+        {
+          ...snapshot,
+          status: "Unavailable",
+          database: "disconnected",
+          error: dbStatus.error || "PostgreSQL is not configured or unreachable",
+        },
+        503,
+        startMs,
+        path
+      );
+    }
+
+    return jsonResponse(
+      {
+        ...snapshot,
+        status: dbStatus.connected ? snapshot.status : "Degraded",
+        database: dbStatus.connected ? "postgresql-connected" : "in-memory-dev",
+        dbLatencyMs: dbStatus.latencyMs,
+      },
+      200,
+      startMs,
+      path
+    );
   }
+
+  const dbGate = await ensureDatabaseGate();
+  if (dbGate.errorResponse) return dbGate.errorResponse;
 
   // 1b. Current authenticated user profile: GET /auth/me
   if (path === "auth/me") {
     const auth = authenticateRequest(request);
     if (auth.errorResponse) return auth.errorResponse;
     return jsonResponse({ success: true, data: sanitizeUserPublic(auth.user!) }, 200, startMs, path);
+  }
+
+  // 1c. Active sessions: GET /auth/sessions
+  if (path === "auth/sessions") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const now = Date.now();
+    const sessions = serverStore.sessions
+      .filter((s) => s.userId === auth.user!.id && !s.revokedAt && s.expiresAt > now)
+      .map((s) => ({
+        id: s.id,
+        userAgent: s.userAgent,
+        ipAddress: s.ipAddress,
+        createdAt: s.createdAt,
+        expiresAt: new Date(s.expiresAt).toISOString(),
+        isCurrent: s.id === auth.payload?.sid,
+      }));
+    return jsonResponse({ success: true, data: sessions }, 200, startMs, path);
+  }
+
+  // 1d. User notifications: GET /notifications
+  if (path === "notifications") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const list = serverStore.notifications.filter((n) => n.userId === auth.user!.id);
+    return jsonResponse({ success: true, data: list }, 200, startMs, path);
   }
 
   // 2. Availability check: GET /bookings/availability
@@ -498,6 +564,10 @@ export async function GET(
 
   // 4. Vehicles list: GET /vehicles (public catalog)
   if (path === "vehicles") {
+    if (dbGate.usePg) {
+      const pgRes = await pgGetVehicles(searchParams);
+      return jsonResponse(pgRes, 200, startMs, path);
+    }
     const approvedAgencyIds = new Set(
       serverStore.agencies.filter((a) => a.isApproved).map((a) => a.id)
     );
@@ -623,6 +693,11 @@ export async function GET(
   // 5. Vehicle Detail: GET /vehicles/:id
   if (route[0] === "vehicles" && route.length === 2) {
     const id = route[1];
+    if (dbGate.usePg) {
+      const pgVeh = await pgGetVehicleById(id);
+      if (!pgVeh) return jsonResponse({ message: "Vehicle not found" }, 404, startMs, path);
+      return jsonResponse({ success: true, data: pgVeh }, 200, startMs, path);
+    }
     const vehicle = serverStore.vehicles.find((v) => v.id === id && !v.isDeleted);
     if (!vehicle) {
       return jsonResponse({ message: "Vehicle not found" }, 404, startMs, path);
@@ -857,9 +932,11 @@ export async function POST(
   const startMs = Date.now();
   const { route } = await params;
   const path = route.join("/");
+  const dbGate = await ensureDatabaseGate();
+  if (dbGate.errorResponse) return dbGate.errorResponse;
   const body = await request.json().catch(() => ({}));
 
-  // 1. Auth: Login (rate limited + real password check + optional MFA + signed JWT)
+  // 1. Auth: Login (rate limited + real password check + TOTP/recovery MFA + session tracking)
   if (path === "auth/login") {
     if (!checkAuthRateLimit(request)) {
       return jsonResponse(
@@ -880,7 +957,7 @@ export async function POST(
       return jsonResponse({ message: "Invalid email or password" }, 401, startMs, path);
     }
 
-    if (user.mfaEnabled) {
+    if (user.mfaEnabled && user.mfaSecret) {
       if (!mfaCode) {
         return jsonResponse(
           { message: "Multi-factor authentication code required", mfaRequired: true },
@@ -889,11 +966,23 @@ export async function POST(
           path
         );
       }
-      if (String(mfaCode) !== user.mfaSecret) {
+      const codeStr = String(mfaCode).trim();
+      const totpOk = verifyTotpCode(user.mfaSecret, codeStr);
+      let recoveryOk = false;
+      if (!totpOk && Array.isArray(user.mfaRecoveryCodes)) {
+        const hashedCode = hashTokenSha256(codeStr.toUpperCase());
+        const idx = user.mfaRecoveryCodes.indexOf(hashedCode);
+        if (idx !== -1) {
+          recoveryOk = true;
+          user.mfaRecoveryCodes.splice(idx, 1); // Single-use recovery code
+        }
+      }
+      if (!totpOk && !recoveryOk) {
         return jsonResponse({ message: "Invalid MFA verification code" }, 401, startMs, path);
       }
     }
 
+    const sid = `sess-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
     const tokenPayload = {
       id: user.id,
       email: user.email,
@@ -901,10 +990,22 @@ export async function POST(
       firstName: user.firstName,
       lastName: user.lastName,
       agencyId: user.agency?.id,
+      sid,
     };
     const accessToken = signToken(tokenPayload, "access");
     const refreshToken = signToken(tokenPayload, "refresh");
     user.refreshToken = refreshToken;
+
+    serverStore.sessions.unshift({
+      id: sid,
+      userId: user.id,
+      refreshTokenHash: hashTokenSha256(refreshToken),
+      userAgent: request.headers.get("user-agent") || "Unknown browser",
+      ipAddress: request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1",
+      revokedAt: null,
+      expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+      createdAt: new Date().toISOString(),
+    });
 
     return jsonResponse(
       {
@@ -922,7 +1023,7 @@ export async function POST(
     );
   }
 
-  // 2. Auth: Register (rate limited + role allowlist + hashed password)
+  // 2. Auth: Register (rate limited + role allowlist + hashed password + verification email)
   if (path === "auth/register") {
     if (!checkAuthRateLimit(request)) {
       return jsonResponse(
@@ -948,17 +1049,22 @@ export async function POST(
       return jsonResponse({ message: "Email is already registered" }, 400, startMs, path);
     }
 
-    // Prevent privilege escalation: self-registration can only be CUSTOMER or AGENCY_OWNER
     const safeRole: "CUSTOMER" | "AGENCY_OWNER" =
       role === "AGENCY_OWNER" ? "AGENCY_OWNER" : "CUSTOMER";
 
     const userId = `u-${Date.now()}`;
     const agencyId = safeRole === "AGENCY_OWNER" && agencyName ? `ag-${Date.now()}` : undefined;
+    const rawVerifyToken = crypto.randomBytes(24).toString("hex");
 
     const newUser: StoreUser = {
       id: userId,
       email: String(email).trim(),
       passwordHash: hashPasswordSync(String(password)),
+      emailVerified: false,
+      emailVerifiedAt: null,
+      emailVerifyTokenHash: hashTokenSha256(rawVerifyToken),
+      emailVerifyExpiresAt: Date.now() + 24 * 60 * 60 * 1000,
+      emailVerifyResentAt: Date.now(),
       mfaEnabled: false,
       firstName: firstName || "User",
       lastName: lastName || "",
@@ -998,6 +1104,13 @@ export async function POST(
       });
     }
 
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+    const emailDelivery = await sendVerificationEmail(
+      newUser.email,
+      `${appUrl}/verify-email?token=${rawVerifyToken}`
+    );
+
+    const sid = `sess-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
     const tokenPayload = {
       id: newUser.id,
       email: newUser.email,
@@ -1005,19 +1118,34 @@ export async function POST(
       firstName: newUser.firstName,
       lastName: newUser.lastName,
       agencyId,
+      sid,
     };
     const accessToken = signToken(tokenPayload, "access");
     const refreshToken = signToken(tokenPayload, "refresh");
     newUser.refreshToken = refreshToken;
 
+    serverStore.sessions.unshift({
+      id: sid,
+      userId: newUser.id,
+      refreshTokenHash: hashTokenSha256(refreshToken),
+      userAgent: request.headers.get("user-agent") || "Unknown browser",
+      ipAddress: request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1",
+      revokedAt: null,
+      expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+      createdAt: new Date().toISOString(),
+    });
+
     return jsonResponse(
       {
         success: true,
-        message: "Registration successful",
+        message: emailDelivery.delivered
+          ? "Registration successful. Please check your email to verify your account."
+          : "Registration successful. Email verification is pending (email provider not configured).",
         data: {
           user: sanitizeUserPublic(newUser),
           accessToken,
           refreshToken,
+          emailDelivery,
         },
       },
       201,
@@ -1066,13 +1194,93 @@ export async function POST(
     );
   }
 
-  // 4. Auth: Logout (revokes refresh token)
+  // 4. Auth: Logout (revokes current session & refresh token)
   if (path === "auth/logout") {
     const auth = authenticateRequest(request);
     if (auth.user) {
       auth.user.refreshToken = null;
+      if (auth.payload?.sid) {
+        const sess = serverStore.sessions.find((s) => s.id === auth.payload!.sid);
+        if (sess) sess.revokedAt = new Date().toISOString();
+      }
     }
     return jsonResponse({ success: true, message: "Logged out successfully" }, 200, startMs, path);
+  }
+
+  // 4b. Auth: Verify Email (single-use SHA-256 token)
+  if (path === "auth/verify-email") {
+    const { token } = body;
+    if (!token) {
+      return jsonResponse({ message: "Verification token is required" }, 400, startMs, path);
+    }
+    const tokenHash = hashTokenSha256(String(token));
+    const user = serverStore.users.find(
+      (u) =>
+        u.emailVerifyTokenHash === tokenHash &&
+        u.emailVerifyExpiresAt &&
+        u.emailVerifyExpiresAt > Date.now()
+    );
+    if (!user) {
+      return jsonResponse({ message: "Invalid or expired email verification token" }, 400, startMs, path);
+    }
+    user.emailVerified = true;
+    user.emailVerifiedAt = new Date().toISOString();
+    user.emailVerifyTokenHash = null;
+    user.emailVerifyExpiresAt = null;
+    return jsonResponse({ success: true, message: "Email address verified successfully" }, 200, startMs, path);
+  }
+
+  // 4c. Auth: Resend Verification Email (60-second cooldown)
+  if (path === "auth/resend-verification") {
+    const auth = authenticateRequest(request);
+    const targetEmail = auth.user?.email || body.email;
+    if (!targetEmail) {
+      return jsonResponse({ message: "Email or authentication required" }, 400, startMs, path);
+    }
+    const user = serverStore.users.find(
+      (u) => u.email.toLowerCase() === String(targetEmail).toLowerCase()
+    );
+    if (!user) {
+      return jsonResponse(
+        { success: true, message: "If an account exists, a verification email has been sent." },
+        200,
+        startMs,
+        path
+      );
+    }
+    if (user.emailVerified) {
+      return jsonResponse({ message: "Email address is already verified" }, 400, startMs, path);
+    }
+    if (user.emailVerifyResentAt && Date.now() - user.emailVerifyResentAt < 60 * 1000) {
+      const waitSec = Math.ceil((60 * 1000 - (Date.now() - user.emailVerifyResentAt)) / 1000);
+      return jsonResponse(
+        { message: `Please wait ${waitSec} seconds before requesting another verification email.` },
+        429,
+        startMs,
+        path
+      );
+    }
+    const rawVerifyToken = crypto.randomBytes(24).toString("hex");
+    user.emailVerifyTokenHash = hashTokenSha256(rawVerifyToken);
+    user.emailVerifyExpiresAt = Date.now() + 24 * 60 * 60 * 1000;
+    user.emailVerifyResentAt = Date.now();
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+    const emailDelivery = await sendVerificationEmail(
+      user.email,
+      `${appUrl}/verify-email?token=${rawVerifyToken}`
+    );
+    return jsonResponse(
+      {
+        success: true,
+        message: emailDelivery.delivered
+          ? "Verification email sent."
+          : "Verification token rotated, but email provider is not configured.",
+        data: { emailDelivery },
+      },
+      200,
+      startMs,
+      path
+    );
   }
 
   // 5. Auth: Forgot Password
@@ -1137,21 +1345,130 @@ export async function POST(
     return jsonResponse({ success: true, message: "Password reset successfully. Please sign in." }, 200, startMs, path);
   }
 
-  // 7. Auth: Optional MFA Setup / Toggle
+  // 7. Auth: TOTP MFA Setup (generates Base32 secret + otpauth URL + 8 hashed recovery codes)
   if (path === "auth/mfa/setup") {
     const auth = authenticateRequest(request);
     if (auth.errorResponse) return auth.errorResponse;
-    const { enable } = body;
-    if (enable) {
-      const secret = String(Math.floor(100000 + Math.random() * 900000));
-      auth.user!.mfaEnabled = true;
-      auth.user!.mfaSecret = secret;
-      return jsonResponse({ success: true, data: { mfaEnabled: true, recoveryCode: secret } }, 200, startMs, path);
-    } else {
-      auth.user!.mfaEnabled = false;
-      auth.user!.mfaSecret = null;
-      return jsonResponse({ success: true, data: { mfaEnabled: false } }, 200, startMs, path);
+    const secret = generateBase32Secret();
+    const otpauthUrl = buildOtpAuthUrl(auth.user!.email, secret, "RentiGo");
+    const recovery = generateRecoveryCodes(8);
+    auth.user!.pendingMfaSecret = secret;
+    auth.user!.mfaRecoveryCodes = recovery.hashed;
+    return jsonResponse(
+      {
+        success: true,
+        data: {
+          secret,
+          otpauthUrl,
+          recoveryCodes: recovery.plain,
+        },
+      },
+      200,
+      startMs,
+      path
+    );
+  }
+
+  // 7b. Auth: TOTP MFA Verify & Activate
+  if (path === "auth/mfa/verify") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const { code } = body;
+    const secret = auth.user!.pendingMfaSecret;
+    if (!secret) {
+      return jsonResponse({ message: "No pending MFA setup found. Start setup first." }, 400, startMs, path);
     }
+    if (!verifyTotpCode(secret, String(code || ""))) {
+      return jsonResponse({ message: "Invalid 6-digit authenticator code" }, 400, startMs, path);
+    }
+    auth.user!.mfaSecret = secret;
+    auth.user!.pendingMfaSecret = null;
+    auth.user!.mfaEnabled = true;
+    return jsonResponse({ success: true, message: "Multi-factor authentication enabled", data: { mfaEnabled: true } }, 200, startMs, path);
+  }
+
+  // 7c. Auth: TOTP MFA Disable (requires password reauthentication + TOTP/recovery code)
+  if (path === "auth/mfa/disable") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const { password, code } = body;
+    if (!password || !verifyPasswordSync(String(password), auth.user!.passwordHash)) {
+      return jsonResponse({ message: "Current password verification failed" }, 401, startMs, path);
+    }
+    if (auth.user!.mfaEnabled && auth.user!.mfaSecret) {
+      const codeStr = String(code || "").trim();
+      const totpOk = verifyTotpCode(auth.user!.mfaSecret, codeStr);
+      const hashedCode = hashTokenSha256(codeStr.toUpperCase());
+      const recIdx = (auth.user!.mfaRecoveryCodes || []).indexOf(hashedCode);
+      if (!totpOk && recIdx === -1) {
+        return jsonResponse({ message: "Valid MFA or recovery code required" }, 401, startMs, path);
+      }
+    }
+    auth.user!.mfaEnabled = false;
+    auth.user!.mfaSecret = null;
+    auth.user!.pendingMfaSecret = null;
+    auth.user!.mfaRecoveryCodes = [];
+    return jsonResponse({ success: true, message: "Multi-factor authentication disabled", data: { mfaEnabled: false } }, 200, startMs, path);
+  }
+
+  // 7d. Auth: Change Password (requires current password, revokes other sessions)
+  if (path === "auth/change-password") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const { currentPassword, newPassword } = body;
+    if (!currentPassword || !verifyPasswordSync(String(currentPassword), auth.user!.passwordHash)) {
+      return jsonResponse({ message: "Current password is incorrect" }, 401, startMs, path);
+    }
+    if (!newPassword || String(newPassword).length < 8) {
+      return jsonResponse({ message: "New password must be at least 8 characters" }, 400, startMs, path);
+    }
+    auth.user!.passwordHash = hashPasswordSync(String(newPassword));
+    const currentSid = auth.payload?.sid;
+    for (const s of serverStore.sessions) {
+      if (s.userId === auth.user!.id && s.id !== currentSid && !s.revokedAt) {
+        s.revokedAt = new Date().toISOString();
+      }
+    }
+    return jsonResponse({ success: true, message: "Password changed and other sessions revoked." }, 200, startMs, path);
+  }
+
+  // 7e. Auth: Revoke Other Sessions
+  if (path === "auth/sessions/revoke-others") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const currentSid = auth.payload?.sid;
+    let revokedCount = 0;
+    for (const s of serverStore.sessions) {
+      if (s.userId === auth.user!.id && s.id !== currentSid && !s.revokedAt) {
+        s.revokedAt = new Date().toISOString();
+        revokedCount += 1;
+      }
+    }
+    return jsonResponse({ success: true, message: `Revoked ${revokedCount} other session(s).` }, 200, startMs, path);
+  }
+
+  // 7f. Auth: Account Deletion Request (requires password reauthentication)
+  if (path === "auth/account/delete-request") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const { password } = body;
+    if (!password || !verifyPasswordSync(String(password), auth.user!.passwordHash)) {
+      return jsonResponse({ message: "Password verification failed" }, 401, startMs, path);
+    }
+    auth.user!.deletionRequestedAt = new Date().toISOString();
+    auth.user!.isActive = false;
+    auth.user!.refreshToken = null;
+    for (const s of serverStore.sessions) {
+      if (s.userId === auth.user!.id && !s.revokedAt) {
+        s.revokedAt = new Date().toISOString();
+      }
+    }
+    return jsonResponse(
+      { success: true, message: "Account deletion requested and active sessions revoked." },
+      200,
+      startMs,
+      path
+    );
   }
 
   // 8. Create Booking: POST /bookings (Authenticated, atomic lock + maintenance + duplicate check)
@@ -1442,6 +1759,8 @@ export async function PATCH(
 
   // 0. Update Own Profile: PATCH /auth/me
   if (path === "auth/me") {
+    const dbGate = await ensureDatabaseGate();
+    if (dbGate.errorResponse) return dbGate.errorResponse;
     const auth = authenticateRequest(request);
     if (auth.errorResponse) return auth.errorResponse;
     if (typeof body.firstName === "string" && body.firstName.trim()) {
@@ -1765,6 +2084,18 @@ export async function PATCH(
     return jsonResponse({ success: true, message: "Vehicle status updated", data: vehicle }, 200, startMs, path);
   }
 
+  // 0b. Mark Notification Read: PATCH /notifications/:id/read
+  if (route[0] === "notifications" && route[2] === "read") {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const notif = serverStore.notifications.find(
+      (n) => n.id === route[1] && n.userId === auth.user!.id
+    );
+    if (!notif) return jsonResponse({ message: "Notification not found" }, 404, startMs, path);
+    notif.isRead = true;
+    return jsonResponse({ success: true, data: notif }, 200, startMs, path);
+  }
+
   return jsonResponse({ message: `Route PATCH /api/v1/${path} not found` }, 404, startMs, path);
 }
 
@@ -1775,6 +2106,20 @@ export async function DELETE(
   const startMs = Date.now();
   const { route } = await params;
   const path = route.join("/");
+  const dbGate = await ensureDatabaseGate();
+  if (dbGate.errorResponse) return dbGate.errorResponse;
+
+  // 0. Revoke Specific Session: DELETE /auth/sessions/:id
+  if (route[0] === "auth" && route[1] === "sessions" && route.length === 3) {
+    const auth = authenticateRequest(request);
+    if (auth.errorResponse) return auth.errorResponse;
+    const sess = serverStore.sessions.find(
+      (s) => s.id === route[2] && s.userId === auth.user!.id
+    );
+    if (!sess) return jsonResponse({ message: "Session not found" }, 404, startMs, path);
+    sess.revokedAt = new Date().toISOString();
+    return jsonResponse({ success: true, message: "Session revoked" }, 200, startMs, path);
+  }
 
   // 1. Remove Maintenance Block: DELETE /vehicles/:id/maintenance/:blockId
   if (route[0] === "vehicles" && route[2] === "maintenance" && route.length >= 4) {

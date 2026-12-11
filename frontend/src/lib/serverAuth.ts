@@ -30,6 +30,7 @@ export interface AuthTokenPayload {
   firstName: string;
   lastName: string;
   agencyId?: string;
+  sid?: string;
   type: "access" | "refresh";
   iat: number;
   exp: number;
@@ -69,7 +70,7 @@ function base64UrlDecode(input: string): string {
 }
 
 export function signToken(
-  user: Pick<StoreUser, "id" | "email" | "role" | "firstName" | "lastName"> & { agencyId?: string },
+  user: Pick<StoreUser, "id" | "email" | "role" | "firstName" | "lastName"> & { agencyId?: string; sid?: string },
   type: "access" | "refresh" = "access"
 ): string {
   const now = Math.floor(Date.now() / 1000);
@@ -82,6 +83,7 @@ export function signToken(
     firstName: user.firstName,
     lastName: user.lastName,
     ...(user.agencyId ? { agencyId: user.agencyId } : {}),
+    ...(user.sid ? { sid: user.sid } : {}),
     type,
     iat: now,
     exp,
@@ -171,6 +173,20 @@ export function authenticateRequest(request: NextRequest): {
     };
   }
 
+  if (payload.sid) {
+    const sess = serverStore.sessions.find((s) => s.id === payload.sid);
+    if (sess && sess.revokedAt) {
+      return {
+        user: null,
+        payload: null,
+        errorResponse: NextResponse.json(
+          { success: false, message: "Session has been revoked. Please sign in again." },
+          { status: 401 }
+        ),
+      };
+    }
+  }
+
   return { user, payload };
 }
 
@@ -222,6 +238,14 @@ export function checkAuthRateLimit(request: NextRequest, limit = 15, windowMs = 
 }
 
 export function sanitizeUserPublic(user: StoreUser) {
-  const { passwordHash: _ph, refreshToken: _rt, mfaSecret: _ms, ...safe } = user;
+  const {
+    passwordHash: _ph,
+    refreshToken: _rt,
+    mfaSecret: _ms,
+    pendingMfaSecret: _pms,
+    mfaRecoveryCodes: _mrc,
+    emailVerifyTokenHash: _evth,
+    ...safe
+  } = user;
   return safe;
 }
