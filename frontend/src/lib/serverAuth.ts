@@ -6,17 +6,22 @@ import { getPrismaClient } from "./prisma";
 let ephemeralSecret: string | null = null;
 
 function getJwtSecret(): string {
-  if (process.env.JWT_SECRET) {
-    return process.env.JWT_SECRET;
-  }
-  if (!ephemeralSecret) {
-    ephemeralSecret =
-      process.env.NODE_ENV === "production"
-        ? crypto.randomBytes(32).toString("hex")
-        : "rentigo-dev-secret-key-change-in-prod";
-    if (process.env.NODE_ENV === "production") {
-      console.warn("[RentiGo Auth] JWT_SECRET is not set; using ephemeral runtime secret.");
+  const secret = process.env.JWT_SECRET?.trim();
+  const strictProd = process.env.VERCEL === "1" || process.env.REQUIRE_POSTGRES === "true";
+
+  if (secret) {
+    if (strictProd && (secret.length < 32 || secret === "rentigo-dev-secret-key-change-in-prod")) {
+      throw new Error("Security configuration error: JWT_SECRET must be at least 32 characters and not a default secret.");
     }
+    return secret;
+  }
+
+  if (strictProd) {
+    throw new Error("Security configuration error: JWT_SECRET must be configured when REQUIRE_POSTGRES=true or VERCEL=1.");
+  }
+
+  if (!ephemeralSecret) {
+    ephemeralSecret = "rentigo-dev-secret-key-change-in-prod";
   }
   return ephemeralSecret;
 }
@@ -33,6 +38,8 @@ export interface AuthTokenPayload {
   agencyId?: string;
   sid?: string;
   type: "access" | "refresh";
+  iss?: string;
+  aud?: string;
   iat: number;
   exp: number;
 }
@@ -86,6 +93,8 @@ export function signToken(
     ...(user.agencyId ? { agencyId: user.agencyId } : {}),
     ...(user.sid ? { sid: user.sid } : {}),
     type,
+    iss: "rentigo",
+    aud: "rentigo-api",
     iat: now,
     exp,
   };
@@ -102,11 +111,15 @@ export function verifyToken(token: string, expectedType: "access" | "refresh" = 
   if (parts.length !== 3) return null;
 
   const [header, body, sig] = parts;
-  const expectedSig = base64UrlEncode(
-    crypto.createHmac("sha256", getJwtSecret()).update(`${header}.${body}`).digest()
-  );
-
   try {
+    const parsedHeader = JSON.parse(base64UrlDecode(header)) as { alg?: string; typ?: string };
+    if (parsedHeader.alg !== "HS256" || parsedHeader.typ !== "JWT") {
+      return null;
+    }
+
+    const expectedSig = base64UrlEncode(
+      crypto.createHmac("sha256", getJwtSecret()).update(`${header}.${body}`).digest()
+    );
     const sigBuf = Buffer.from(sig);
     const expectedBuf = Buffer.from(expectedSig);
     if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
@@ -119,6 +132,12 @@ export function verifyToken(token: string, expectedType: "access" | "refresh" = 
       return null;
     }
     if (decoded.type !== expectedType) {
+      return null;
+    }
+    if (decoded.iss && decoded.iss !== "rentigo") {
+      return null;
+    }
+    if (decoded.aud && decoded.aud !== "rentigo-api") {
       return null;
     }
     return decoded;

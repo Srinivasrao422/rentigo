@@ -141,16 +141,39 @@ function recordTelemetry(startMs: number, path: string, status: number, message?
   }
 }
 
+function resolveAllowedOrigin(): string {
+  const raw = process.env.APP_BASE_URL || process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return "http://localhost:3000";
+  }
+}
+
 function jsonResponse(data: any, status = 200, startMs?: number, path?: string) {
+  const durationMs = startMs !== undefined ? Math.max(1, Date.now() - startMs) : undefined;
   if (startMs !== undefined && path !== undefined) {
     recordTelemetry(startMs, path, status, data?.message);
+    if (status >= 500 || status === 429) {
+      console.warn(
+        JSON.stringify({
+          level: status >= 500 ? "error" : "warn",
+          requestId: crypto.randomUUID(),
+          route: path,
+          status,
+          durationMs,
+          category: status >= 500 ? "server_error" : "rate_limit",
+        })
+      );
+    }
   }
   return NextResponse.json(data, {
     status,
     headers: {
-      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Origin": resolveAllowedOrigin(),
       "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      Vary: "Origin",
     },
   });
 }
@@ -435,10 +458,18 @@ export async function GET(
       );
     }
 
+    const performanceStatus = snapshot.avgLatencyMs >= 1500 ? "slow" : "normal";
+    const healthStatus: "Healthy" | "Degraded" = !dbStatus.connected
+      ? "Degraded"
+      : serverStore.errorCount >= 10 || dbStatus.latencyMs > 2500
+      ? "Degraded"
+      : "Healthy";
+
     return jsonResponse(
       {
         ...snapshot,
-        status: dbStatus.connected ? snapshot.status : "Degraded",
+        status: healthStatus,
+        performanceStatus,
         database: dbStatus.connected ? "postgresql-connected" : "in-memory-dev",
         dbLatencyMs: dbStatus.latencyMs,
       },
@@ -1371,6 +1402,9 @@ export async function POST(
 
   // 3. Auth: Refresh Token
   if (path === "auth/refresh-token") {
+    if (dbGate.usePg && !(await checkPgRateLimit(`refresh:ip:${clientIp}`, 60, 15 * 60 * 1000))) {
+      return jsonResponse({ message: "Too many token refresh requests. Please try again later." }, 429, startMs, path);
+    }
     const { refreshToken } = body;
     if (!refreshToken) {
       return jsonResponse({ message: "Refresh token required" }, 400, startMs, path);
@@ -1603,6 +1637,9 @@ export async function POST(
   if (path === "auth/mfa/setup") {
     const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg && !(await checkPgRateLimit(`mfa-setup:${auth.user!.id}`, 10, 15 * 60 * 1000))) {
+      return jsonResponse({ message: "Too many MFA setup attempts. Please try again later." }, 429, startMs, path);
+    }
     if (dbGate.usePg) {
       const data = await pgMfaSetup(auth.user!.id, auth.user!.email);
       return jsonResponse({ success: true, data }, 200, startMs, path);
@@ -1631,6 +1668,9 @@ export async function POST(
   if (path === "auth/mfa/verify") {
     const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg && !(await checkPgRateLimit(`mfa-verify:${auth.user!.id}`, 10, 15 * 60 * 1000))) {
+      return jsonResponse({ message: "Too many MFA verification attempts. Please try again later." }, 429, startMs, path);
+    }
     const { code } = body;
     if (dbGate.usePg) {
       const res = await pgMfaVerify(auth.user!.id, String(code || ""));
@@ -1653,6 +1693,9 @@ export async function POST(
   if (path === "auth/mfa/disable") {
     const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg && !(await checkPgRateLimit(`mfa-disable:${auth.user!.id}`, 10, 15 * 60 * 1000))) {
+      return jsonResponse({ message: "Too many MFA disable attempts. Please try again later." }, 429, startMs, path);
+    }
     const { password, code } = body;
     if (dbGate.usePg) {
       const res = await pgMfaDisable(auth.user!.id, String(password || ""), String(code || ""));
@@ -1681,6 +1724,9 @@ export async function POST(
   if (path === "auth/change-password") {
     const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg && !(await checkPgRateLimit(`change-pw:${auth.user!.id}`, 10, 15 * 60 * 1000))) {
+      return jsonResponse({ message: "Too many password change attempts. Please try again later." }, 429, startMs, path);
+    }
     const { currentPassword, newPassword } = body;
     if (!newPassword || String(newPassword).length < 8) {
       return jsonResponse({ message: "New password must be at least 8 characters" }, 400, startMs, path);

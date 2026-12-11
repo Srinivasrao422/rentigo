@@ -595,6 +595,11 @@ export async function checkPgRateLimit(
   const now = new Date();
   const nextReset = new Date(now.getTime() + windowMs);
 
+  // Opportunistic cleanup of expired buckets (~5% of requests) to bound table growth
+  if (Math.random() < 0.05) {
+    prisma.rateLimitBucket.deleteMany({ where: { resetAt: { lt: now } } }).catch(() => {});
+  }
+
   return prisma.$transaction(async (tx) => {
     const existing = await tx.rateLimitBucket.findUnique({ where: { key } });
     if (!existing || existing.resetAt <= now) {

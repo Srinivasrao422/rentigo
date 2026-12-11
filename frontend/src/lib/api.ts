@@ -3,10 +3,7 @@ function getApiBaseUrl(): string {
     const configured = process.env.NEXT_PUBLIC_API_URL;
     // If not set, or set to un-deployed railway placeholder, use same-origin relative /api/v1
     if (!configured || configured.includes("rentigo-backend.up.railway.app")) {
-      const isLocal =
-        window.location.hostname === "localhost" ||
-        window.location.hostname === "127.0.0.1";
-      return isLocal ? "http://localhost:5001/api/v1" : "/api/v1";
+      return "/api/v1";
     }
     return configured;
   }
