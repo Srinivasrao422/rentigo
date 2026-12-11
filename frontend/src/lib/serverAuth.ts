@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { serverStore, StoreUser } from "./serverStore";
+import { getPrismaClient } from "./prisma";
 
 let ephemeralSecret: string | null = null;
 
@@ -199,6 +200,115 @@ export function requireRoles(
   errorResponse?: NextResponse;
 } {
   const auth = authenticateRequest(request);
+  if (auth.errorResponse || !auth.user) return auth;
+
+  if (!allowedRoles.includes(auth.user.role)) {
+    return {
+      user: null,
+      payload: null,
+      errorResponse: NextResponse.json(
+        {
+          success: false,
+          message: `Access denied: requires one of [${allowedRoles.join(", ")}]`,
+        },
+        { status: 403 }
+      ),
+    };
+  }
+
+  return auth;
+}
+
+export async function authenticateRequestAsync(
+  request: NextRequest,
+  usePg: boolean
+): Promise<{
+  user: any | null;
+  payload: AuthTokenPayload | null;
+  errorResponse?: NextResponse;
+}> {
+  if (!usePg) {
+    return authenticateRequest(request);
+  }
+
+  const token = extractBearerToken(request);
+  if (!token) {
+    return {
+      user: null,
+      payload: null,
+      errorResponse: NextResponse.json(
+        { success: false, message: "Authentication token required" },
+        { status: 401 }
+      ),
+    };
+  }
+
+  const payload = verifyToken(token, "access");
+  if (!payload) {
+    return {
+      user: null,
+      payload: null,
+      errorResponse: NextResponse.json(
+        { success: false, message: "Invalid or expired authentication token" },
+        { status: 401 }
+      ),
+    };
+  }
+
+  const prisma = getPrismaClient();
+  if (!prisma) {
+    return {
+      user: null,
+      payload: null,
+      errorResponse: NextResponse.json(
+        { success: false, message: "PostgreSQL database unavailable" },
+        { status: 503 }
+      ),
+    };
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { id: payload.id },
+    include: { agency: true },
+  });
+  if (!user || !user.isActive) {
+    return {
+      user: null,
+      payload: null,
+      errorResponse: NextResponse.json(
+        { success: false, message: "User account is inactive or no longer exists" },
+        { status: 401 }
+      ),
+    };
+  }
+
+  if (payload.sid) {
+    const sess = await prisma.userSession.findUnique({ where: { id: payload.sid } });
+    if (sess && sess.revokedAt) {
+      return {
+        user: null,
+        payload: null,
+        errorResponse: NextResponse.json(
+          { success: false, message: "Session has been revoked. Please sign in again." },
+          { status: 401 }
+        ),
+      };
+    }
+  }
+
+  return { user, payload };
+}
+
+export async function requireRolesAsync(
+  request: NextRequest,
+  allowedRoles: Array<"CUSTOMER" | "AGENCY_OWNER" | "ADMIN">,
+  usePg: boolean
+): Promise<{
+  user: any | null;
+  payload: AuthTokenPayload | null;
+  errorResponse?: NextResponse;
+}> {
+  const auth = await authenticateRequestAsync(request, usePg);
   if (auth.errorResponse || !auth.user) return auth;
 
   if (!allowedRoles.includes(auth.user.role)) {

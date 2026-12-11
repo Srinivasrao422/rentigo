@@ -1,8 +1,22 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { serverStore, StoreVehicle, StoreBooking, StoreUser } from "@/lib/serverStore";
-import { checkDatabaseReady } from "@/lib/prisma";
-import { ensureDatabaseGate, pgGetVehicles, pgGetVehicleById } from "@/lib/prismaDb";
+import { checkDatabaseReady, getPrismaClient } from "@/lib/prisma";
+import {
+  ensureDatabaseGate,
+  pgGetVehicles,
+  pgGetVehicleById,
+  pgGetCustomerBookings,
+  pgGetAgencyBookings,
+  pgGetAllBookings,
+  pgCreateBooking,
+  pgGetSavedVehicles,
+  pgSaveVehicle,
+  pgUnsaveVehicle,
+  pgGetNotifications,
+  pgMarkNotificationRead,
+  pgGetAdminAnalytics,
+} from "@/lib/prismaDb";
 import {
   generateBase32Secret,
   verifyTotpCode,
@@ -13,7 +27,9 @@ import {
 import { sendVerificationEmail, sendPasswordResetEmail } from "@/lib/emailService";
 import {
   authenticateRequest,
+  authenticateRequestAsync,
   requireRoles,
+  requireRolesAsync,
   verifyPasswordSync,
   hashPasswordSync,
   signToken,
@@ -720,8 +736,12 @@ export async function GET(
 
   // 5b. Saved Vehicles: GET /customer/saved-vehicles
   if (path === "customer/saved-vehicles") {
-    const auth = authenticateRequest(request);
+    const auth = await authenticateRequestAsync(request, dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const vehicles = await pgGetSavedVehicles(auth.user!.id);
+      return jsonResponse({ success: true, data: vehicles }, 200, startMs, path);
+    }
     const ids = serverStore.savedVehiclesByUser[auth.user!.id] || [];
     const vehicles = serverStore.vehicles.filter((v) => ids.includes(v.id) && !v.isDeleted);
     return jsonResponse({ success: true, data: vehicles }, 200, startMs, path);
@@ -729,8 +749,12 @@ export async function GET(
 
   // 6. Bookings: Customer (Authenticated, scoped to own bookings)
   if (path === "bookings/customer") {
-    const auth = requireRoles(request, ["CUSTOMER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["CUSTOMER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const data = await pgGetCustomerBookings(auth.user!.id, auth.user!.role === "ADMIN");
+      return jsonResponse({ success: true, count: data.length, data }, 200, startMs, path);
+    }
     expireStalePendingBookings();
 
     const enriched = serverStore.bookings
@@ -744,8 +768,12 @@ export async function GET(
 
   // 7. Bookings: Agency (Agency Owner or Admin, scoped to agency)
   if (path === "bookings/agency") {
-    const auth = requireRoles(request, ["AGENCY_OWNER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["AGENCY_OWNER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const data = await pgGetAgencyBookings(auth.user!.agency?.id, auth.user!.role === "ADMIN");
+      return jsonResponse({ success: true, count: data.length, data }, 200, startMs, path);
+    }
     expireStalePendingBookings();
 
     const agencyId = auth.user!.agency?.id;
@@ -765,8 +793,12 @@ export async function GET(
 
   // 8. Bookings: All (Admin only)
   if (path === "bookings/all") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      const data = await pgGetAllBookings();
+      return jsonResponse({ success: true, count: data.length, data }, 200, startMs, path);
+    }
     expireStalePendingBookings();
 
     const enriched = serverStore.bookings.map((b) => ({
@@ -857,8 +889,11 @@ export async function GET(
 
   // 12. Admin Analytics (Admin only, computed from real records)
   if (path === "admin/analytics") {
-    const auth = requireRoles(request, ["ADMIN"]);
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
+    if (dbGate.usePg) {
+      return jsonResponse({ success: true, data: await pgGetAdminAnalytics() }, 200, startMs, path);
+    }
     return jsonResponse({ success: true, data: computeRealAnalytics() }, 200, startMs, path);
   }
 
@@ -1473,7 +1508,7 @@ export async function POST(
 
   // 8. Create Booking: POST /bookings (Authenticated, atomic lock + maintenance + duplicate check)
   if (path === "bookings") {
-    const auth = requireRoles(request, ["CUSTOMER", "ADMIN"]);
+    const auth = await requireRolesAsync(request, ["CUSTOMER", "ADMIN"], dbGate.usePg);
     if (auth.errorResponse) return auth.errorResponse;
 
     const { vehicleId, startDate, endDate, pickupLocation, dropoffLocation, notes } = body;
@@ -1485,6 +1520,23 @@ export async function POST(
     const end = new Date(endDate);
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
       return jsonResponse({ message: "Return date/time must be strictly after pickup date/time" }, 400, startMs, path);
+    }
+
+    if (dbGate.usePg) {
+      const pgResult = await pgCreateBooking(auth.user!.id, body);
+      if ("error" in pgResult) {
+        return jsonResponse({ message: pgResult.error }, pgResult.status || 409, startMs, path);
+      }
+      return jsonResponse(
+        {
+          success: true,
+          message: "Booking requested successfully! The agency will review your request shortly.",
+          data: pgResult.booking,
+        },
+        201,
+        startMs,
+        path
+      );
     }
 
     // Acquire synchronous vehicle mutex to prevent race conditions
