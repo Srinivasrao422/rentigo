@@ -28,100 +28,178 @@ export function sanitizePgUser(user: any) {
   return safe;
 }
 
+export function isBetaInviteOnlyEnabled(): boolean {
+  const raw = process.env.BETA_INVITE_ONLY;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  // Fail closed in production or Vercel environments
+  return process.env.NODE_ENV === "production" || process.env.VERCEL === "1";
+}
+
 export async function pgRegister(body: any, request: NextRequest) {
   const prisma = getPrismaClient()!;
+  const inviteOnly = isBetaInviteOnlyEnabled();
   const email = String(body.email || "").trim().toLowerCase();
   const password = String(body.password || "");
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8) {
     return { status: 400, message: "Valid email and password (minimum 8 characters) are required" };
   }
 
-  const existing = await prisma.user.findUnique({ where: { email } });
-  if (existing) {
-    return { status: 400, message: "Email is already registered" };
+  const requestedRole = String(body.role || "CUSTOMER").toUpperCase();
+  if (inviteOnly && requestedRole === "ADMIN") {
+    return { status: 403, message: "Administrator registration is not permitted" };
   }
 
-  const safeRole = body.role === "AGENCY_OWNER" ? "AGENCY_OWNER" : "CUSTOMER";
+  const safeRole: "CUSTOMER" | "AGENCY_OWNER" =
+    requestedRole === "AGENCY_OWNER" ? "AGENCY_OWNER" : "CUSTOMER";
   const agencyInput = body.agency && typeof body.agency === "object" ? body.agency : {};
   const agencyName = String(agencyInput.name || body.agencyName || "").trim();
   if (safeRole === "AGENCY_OWNER" && !agencyName) {
     return { status: 400, message: "Agency business name is required for rental agency registration" };
   }
 
+  const rawInviteToken = String(body.invitationToken || "").trim();
+  if (inviteOnly && !rawInviteToken) {
+    return { status: 403, message: "Valid beta invitation required for registration" };
+  }
+
   const rawVerifyToken = crypto.randomBytes(32).toString("hex");
   const verifyHours = Number(process.env.EMAIL_VERIFY_TTL_HOURS || 24);
 
-  const created = await prisma.$transaction(async (tx) => {
-    const user = await tx.user.create({
-      data: {
-        email,
-        password: hashPasswordSync(password),
-        firstName: body.firstName || "User",
-        lastName: body.lastName || "",
-        phone: body.phone || null,
-        role: safeRole,
-        isActive: true,
-        emailVerified: false,
-        emailVerifyTokenHash: hashTokenSha256(rawVerifyToken),
-        emailVerifyExpiresAt: new Date(Date.now() + verifyHours * 60 * 60 * 1000),
-        emailVerifyResentAt: new Date(),
-        mfaEnabled: false,
-        mfaRecoveryCodes: [],
-        ...(safeRole === "AGENCY_OWNER"
-          ? {
-              agency: {
-                create: {
-                  name: agencyName,
-                  description: agencyInput.description || "Independent rental fleet on RentiGo.",
-                  address: agencyInput.address || body.address || "100 Main St",
-                  city: agencyInput.city || body.city || "Bengaluru",
-                  state: agencyInput.state || body.state || "KA",
-                  postalCode: agencyInput.postalCode || body.postalCode || "560001",
-                  contactPhone: agencyInput.contactPhone || body.phone || "+91 98000 00000",
-                  contactEmail: agencyInput.contactEmail || email,
-                  isApproved: false,
+  let created: { user: any; accessToken: string; refreshToken: string };
+  try {
+    created = await prisma.$transaction(async (tx) => {
+      const now = new Date();
+      let inviteId: string | null = null;
+
+      if (inviteOnly) {
+        const tokenHash = hashTokenSha256(rawInviteToken);
+        const invite = await tx.betaInvitation.findUnique({ where: { tokenHash } });
+        if (
+          !invite ||
+          invite.status !== "PENDING" ||
+          invite.expiresAt <= now ||
+          invite.emailNormalized !== email ||
+          invite.role !== safeRole
+        ) {
+          throw { status: 403, message: "Invalid, expired, or mismatched beta invitation" };
+        }
+        inviteId = invite.id;
+      }
+
+      const existing = await tx.user.findUnique({ where: { email } });
+      if (existing) {
+        throw {
+          status: inviteOnly ? 403 : 400,
+          message: inviteOnly
+            ? "Invalid, expired, or mismatched beta invitation"
+            : "Email is already registered",
+        };
+      }
+
+      const user = await tx.user.create({
+        data: {
+          email,
+          password: hashPasswordSync(password),
+          firstName: body.firstName || "User",
+          lastName: body.lastName || "",
+          phone: body.phone || null,
+          role: safeRole,
+          isActive: true,
+          emailVerified: false,
+          emailVerifyTokenHash: hashTokenSha256(rawVerifyToken),
+          emailVerifyExpiresAt: new Date(Date.now() + verifyHours * 60 * 60 * 1000),
+          emailVerifyResentAt: new Date(),
+          mfaEnabled: false,
+          mfaRecoveryCodes: [],
+          ...(safeRole === "AGENCY_OWNER"
+            ? {
+                agency: {
+                  create: {
+                    name: agencyName,
+                    description: agencyInput.description || "Independent rental fleet on RentiGo.",
+                    address: agencyInput.address || body.address || "100 Main St",
+                    city: agencyInput.city || body.city || "Bengaluru",
+                    state: agencyInput.state || body.state || "KA",
+                    postalCode: agencyInput.postalCode || body.postalCode || "560001",
+                    contactPhone: agencyInput.contactPhone || body.phone || "+91 98000 00000",
+                    contactEmail: agencyInput.contactEmail || email,
+                    isApproved: false,
+                  },
                 },
-              },
-            }
-          : {}),
-      },
-      include: { agency: true },
+              }
+            : {}),
+        },
+        include: { agency: true },
+      });
+
+      if (inviteOnly && inviteId) {
+        const claimed = await tx.betaInvitation.updateMany({
+          where: {
+            id: inviteId,
+            status: "PENDING",
+            expiresAt: { gt: now },
+            redeemedAt: null,
+          },
+          data: {
+            status: "REDEEMED",
+            redeemedAt: now,
+            redeemedByUserId: user.id,
+          },
+        });
+        if (claimed.count !== 1) {
+          throw { status: 403, message: "Invalid, expired, or mismatched beta invitation" };
+        }
+      }
+
+      const session = await tx.userSession.create({
+        data: {
+          userId: user.id,
+          refreshTokenHash: "pending",
+          userAgent: request.headers.get("user-agent") || "Unknown browser",
+          ipAddress: request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1",
+          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        },
+      });
+
+      const tokenPayload = {
+        id: user.id,
+        email: user.email,
+        role: user.role as any,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        agencyId: user.agency?.id,
+        sid: session.id,
+      };
+
+      const accessToken = signToken(tokenPayload, "access");
+      const refreshToken = signToken(tokenPayload, "refresh");
+
+      await tx.userSession.update({
+        where: { id: session.id },
+        data: { refreshTokenHash: hashTokenSha256(refreshToken) },
+      });
+      await tx.user.update({
+        where: { id: user.id },
+        data: { refreshToken: hashTokenSha256(refreshToken) },
+      });
+
+      return { user, accessToken, refreshToken };
     });
-
-    const session = await tx.userSession.create({
-      data: {
-        userId: user.id,
-        refreshTokenHash: "pending",
-        userAgent: request.headers.get("user-agent") || "Unknown browser",
-        ipAddress: request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1",
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-      },
-    });
-
-    const tokenPayload = {
-      id: user.id,
-      email: user.email,
-      role: user.role as any,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      agencyId: user.agency?.id,
-      sid: session.id,
-    };
-
-    const accessToken = signToken(tokenPayload, "access");
-    const refreshToken = signToken(tokenPayload, "refresh");
-
-    await tx.userSession.update({
-      where: { id: session.id },
-      data: { refreshTokenHash: hashTokenSha256(refreshToken) },
-    });
-    await tx.user.update({
-      where: { id: user.id },
-      data: { refreshToken: hashTokenSha256(refreshToken) },
-    });
-
-    return { user, accessToken, refreshToken };
-  });
+  } catch (err: any) {
+    if (err?.status && err?.message) {
+      return { status: err.status, message: err.message };
+    }
+    if (err?.code === "P2002") {
+      return {
+        status: inviteOnly ? 403 : 400,
+        message: inviteOnly
+          ? "Invalid, expired, or mismatched beta invitation"
+          : "Email is already registered",
+      };
+    }
+    throw err;
+  }
 
   const verifyUrl = buildSafeActionUrl("/verify-email", rawVerifyToken);
   const emailDelivery = await sendVerificationEmail(created.user.email, verifyUrl, {
@@ -625,4 +703,119 @@ export async function checkPgRateLimit(
     });
     return true;
   });
+}
+
+const SAFE_INVITE_SELECT = {
+  id: true,
+  emailNormalized: true,
+  role: true,
+  status: true,
+  expiresAt: true,
+  redeemedAt: true,
+  redeemedByUserId: true,
+  createdByAdminId: true,
+  revokedAt: true,
+  createdAt: true,
+  updatedAt: true,
+};
+
+export async function pgCreateBetaInvitation(adminUser: any, body: any) {
+  const prisma = getPrismaClient()!;
+  const emailNormalized = String(body.email || "").trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNormalized)) {
+    return { status: 400, message: "Valid recipient email address is required" };
+  }
+
+  const role = String(body.role || "CUSTOMER").toUpperCase();
+  if (role !== "CUSTOMER" && role !== "AGENCY_OWNER") {
+    return { status: 400, message: "Invitation role must be CUSTOMER or AGENCY_OWNER" };
+  }
+
+  const rawDays = Number(body.expiresInDays ?? 7);
+  const expiresInDays = Number.isFinite(rawDays) ? Math.min(30, Math.max(1, Math.floor(rawDays))) : 7;
+  const expiresAt = new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000);
+
+  const rawToken = crypto.randomBytes(32).toString("hex");
+  const tokenHash = hashTokenSha256(rawToken);
+
+  const invitation = await prisma.$transaction(async (tx) => {
+    const created = await tx.betaInvitation.create({
+      data: {
+        tokenHash,
+        emailNormalized,
+        role: role as any,
+        status: "PENDING",
+        expiresAt,
+        createdByAdminId: adminUser.id,
+      },
+      select: SAFE_INVITE_SELECT,
+    });
+
+    await tx.auditLog.create({
+      data: {
+        userId: adminUser.id,
+        action: "BETA_INVITATION_CREATED",
+        entity: "BetaInvitation",
+        entityId: created.id,
+        details: { role, expiresAt: expiresAt.toISOString() },
+      },
+    });
+
+    return created;
+  });
+
+  return {
+    status: 201,
+    data: {
+      invitation,
+      invitationToken: rawToken,
+      emailSent: false,
+      notice: "Email delivery is not configured on staging; copy and share this one-time invitation token securely.",
+    },
+  };
+}
+
+export async function pgListBetaInvitations() {
+  const prisma = getPrismaClient()!;
+  return prisma.betaInvitation.findMany({
+    select: SAFE_INVITE_SELECT,
+    orderBy: { createdAt: "desc" },
+    take: 200,
+  });
+}
+
+export async function pgRevokeBetaInvitation(adminUser: any, id: string) {
+  const prisma = getPrismaClient()!;
+  const existing = await prisma.betaInvitation.findUnique({
+    where: { id },
+    select: SAFE_INVITE_SELECT,
+  });
+  if (!existing) {
+    return { status: 404, message: "Beta invitation not found" };
+  }
+  if (existing.status !== "PENDING") {
+    return { status: 400, message: `Cannot revoke invitation in ${existing.status} state` };
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const inv = await tx.betaInvitation.update({
+      where: { id },
+      data: { status: "REVOKED", revokedAt: new Date() },
+      select: SAFE_INVITE_SELECT,
+    });
+
+    await tx.auditLog.create({
+      data: {
+        userId: adminUser.id,
+        action: "BETA_INVITATION_REVOKED",
+        entity: "BetaInvitation",
+        entityId: id,
+        details: { role: existing.role },
+      },
+    });
+
+    return inv;
+  });
+
+  return { status: 200, data: updated };
 }

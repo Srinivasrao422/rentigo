@@ -57,6 +57,10 @@ import {
   pgDeleteAccountRequest,
   pgUpdateProfile,
   checkPgRateLimit,
+  isBetaInviteOnlyEnabled,
+  pgCreateBetaInvitation,
+  pgListBetaInvitations,
+  pgRevokeBetaInvitation,
 } from "@/lib/prismaAuthDb";
 import {
   generateBase32Secret,
@@ -1116,6 +1120,27 @@ export async function GET(
     return jsonResponse({ success: true, count: serverStore.auditLogs.length, data: serverStore.auditLogs }, 200, startMs, path);
   }
 
+  // 18. Beta Registration Mode Status (public boolean, no secrets)
+  if (path === "auth/beta-status") {
+    return jsonResponse(
+      { success: true, data: { inviteOnly: isBetaInviteOnlyEnabled() } },
+      200,
+      startMs,
+      path
+    );
+  }
+
+  // 19. Admin Beta Invitations List (Admin only, tokenHash omitted)
+  if (path === "admin/beta-invitations") {
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
+    if (auth.errorResponse) return auth.errorResponse;
+    if (!dbGate.usePg) {
+      return jsonResponse({ message: "PostgreSQL required for beta invitations" }, 503, startMs, path);
+    }
+    const list = await pgListBetaInvitations();
+    return jsonResponse({ success: true, count: list.length, data: list }, 200, startMs, path);
+  }
+
   return jsonResponse({ message: `Route GET /api/v1/${path} not found` }, 404, startMs, path);
 }
 
@@ -2094,6 +2119,42 @@ export async function POST(
     };
     serverStore.auditLogs.unshift(newLog);
     return jsonResponse({ success: true, data: newLog }, 201, startMs, path);
+  }
+
+  // 12b. Admin Beta Invitations: POST /admin/beta-invitations
+  if (path === "admin/beta-invitations") {
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
+    if (auth.errorResponse) return auth.errorResponse;
+    if (!dbGate.usePg) {
+      return jsonResponse({ message: "PostgreSQL required for beta invitations" }, 503, startMs, path);
+    }
+    const allowed = await checkPgRateLimit(`admin-invite:${auth.user!.id}`, 30, 15 * 60 * 1000);
+    if (!allowed) {
+      return jsonResponse({ message: "Too many invitation requests. Please try again later." }, 429, startMs, path);
+    }
+    const res = await pgCreateBetaInvitation(auth.user!, body);
+    return jsonResponse(
+      { success: res.status === 201, message: res.message, ...(res.data ? { data: res.data } : {}) },
+      res.status,
+      startMs,
+      path
+    );
+  }
+
+  // 12c. Admin Revoke Beta Invitation: POST /admin/beta-invitations/:id/revoke
+  if (route[0] === "admin" && route[1] === "beta-invitations" && route[3] === "revoke" && route.length === 4) {
+    const auth = await requireRolesAsync(request, ["ADMIN"], dbGate.usePg);
+    if (auth.errorResponse) return auth.errorResponse;
+    if (!dbGate.usePg) {
+      return jsonResponse({ message: "PostgreSQL required for beta invitations" }, 503, startMs, path);
+    }
+    const res = await pgRevokeBetaInvitation(auth.user!, route[2]);
+    return jsonResponse(
+      { success: res.status === 200, message: res.message, ...(res.data ? { data: res.data } : {}) },
+      res.status,
+      startMs,
+      path
+    );
   }
 
   // 13. Save Vehicle: POST /customer/saved-vehicles/:vehicleId

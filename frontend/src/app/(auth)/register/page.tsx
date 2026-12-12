@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuthStore } from "../../../store/authStore";
+import { apiRequest } from "../../../lib/api";
 import { Button } from "../../../components/ui/Button";
 import {
   Car,
@@ -14,6 +15,8 @@ import {
   Phone,
   MapPin,
   ArrowRight,
+  KeyRound,
+  ShieldCheck,
 } from "lucide-react";
 import { toast } from "sonner";
 import { UserRole } from "../../../types";
@@ -36,11 +39,43 @@ export default function RegisterPage() {
   const [agencyState, setAgencyState] = useState("CA");
   const [agencyPhone, setAgencyPhone] = useState("");
 
+  const [inviteOnly, setInviteOnly] = useState<boolean>(true);
+  const [invitationToken, setInvitationToken] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      const urlInvite = params.get("invite");
+      if (urlInvite) {
+        setInvitationToken(urlInvite.trim());
+        window.history.replaceState(null, "", window.location.pathname);
+      }
+    }
+    apiRequest<{ inviteOnly: boolean }>("/auth/beta-status", { requiresAuth: false, cache: "no-store" })
+      .then((res) => {
+        if (active && typeof res?.inviteOnly === "boolean") {
+          setInviteOnly(res.inviteOnly);
+        }
+      })
+      .catch(() => {
+        // Fail closed on error
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLoading) return;
     setError(null);
+
+    if (inviteOnly && !invitationToken.trim()) {
+      setError("A valid beta invitation token is required to register.");
+      return;
+    }
 
     const payload: any = {
       role,
@@ -49,6 +84,7 @@ export default function RegisterPage() {
       email,
       phone: phone || undefined,
       password,
+      ...(inviteOnly ? { invitationToken: invitationToken.trim() } : {}),
     };
 
     if (role === "AGENCY_OWNER") {
@@ -68,6 +104,7 @@ export default function RegisterPage() {
 
     try {
       const user = await register(payload);
+      setInvitationToken("");
       toast.success(`Account registered! Welcome to RentiGo, ${user.firstName}.`);
 
       if (user.role === "AGENCY_OWNER") {
@@ -126,10 +163,46 @@ export default function RegisterPage() {
 
         {/* Form Card */}
         <div className="rounded-2xl border border-gray-200/80 bg-white p-6 shadow-sm dark:border-gray-800 dark:bg-gray-900">
+          {inviteOnly && (
+            <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-blue-200 bg-blue-50/80 p-3 text-xs text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-200">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-blue-600 mt-0.5" />
+              <div>
+                <div className="font-bold">Invite-Only Beta</div>
+                <div className="text-[11px] opacity-90">
+                  Registration is currently restricted to invited customers and rental agencies.
+                </div>
+              </div>
+            </div>
+          )}
           <form onSubmit={handleSubmit} className="space-y-4">
             {error && (
               <div className="rounded-xl bg-red-50 p-3 text-xs font-medium text-red-700 dark:bg-red-950/40 dark:text-red-300">
                 {error}
+              </div>
+            )}
+
+            {inviteOnly && (
+              <div>
+                <label
+                  htmlFor="invitation-token"
+                  className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1"
+                >
+                  Beta Invitation Token
+                </label>
+                <div className="relative">
+                  <KeyRound className="absolute left-3 top-2.5 h-4 w-4 text-gray-400" />
+                  <input
+                    id="invitation-token"
+                    type="text"
+                    required
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="Paste your one-time invitation token"
+                    value={invitationToken}
+                    onChange={(e) => setInvitationToken(e.target.value)}
+                    className="w-full rounded-xl border border-gray-300 bg-white pl-9 pr-3 py-2.5 text-xs font-mono text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-700 dark:bg-gray-800 dark:text-white"
+                  />
+                </div>
               </div>
             )}
 

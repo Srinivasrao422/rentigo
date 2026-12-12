@@ -384,3 +384,29 @@ model RateLimitBucket {
 
   @@index([resetAt])
 }
+
+enum BetaInvitationStatus {
+  PENDING
+  REDEEMED
+  REVOKED
+  EXPIRED
+}
+
+model BetaInvitation {
+  id               String               @id @default(uuid())
+  tokenHash        String               @unique
+  emailNormalized  String
+  role             UserRole
+  status           BetaInvitationStatus @default(PENDING)
+  expiresAt        DateTime
+  redeemedAt       DateTime?
+  redeemedByUserId String?              @unique
+  createdByAdminId String?
+  revokedAt        DateTime?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  @@index([emailNormalized, status])
+  @@index([status, expiresAt])
+  @@index([createdByAdminId])
+}
