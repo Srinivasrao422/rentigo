@@ -618,9 +618,9 @@ export async function GET(
       }
     }
 
-    const discountAmount = Math.max(0, standardDailyTotal - basePrice);
-    const taxAmount = Math.round(basePrice * 0.18 * 100) / 100;
-    const totalAmount = basePrice + taxAmount + securityDeposit;
+    const discountAmount = Math.max(0, standardDailyTotal - Number(basePrice));
+    const taxAmount = Math.round(Number(basePrice) * 0.18 * 100) / 100;
+    const totalAmount = Number(basePrice) + taxAmount + Number(securityDeposit ?? 0);
 
     let availability: { available: boolean; reason?: string };
     if (dbGate.usePg) {

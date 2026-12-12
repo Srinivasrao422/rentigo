@@ -996,7 +996,7 @@ export default function CustomerBookingsPage() {
                     </div>
                     <div className="text-gray-500">{invoiceBooking.customer?.email}</div>
                     <div className="text-gray-500">
-                      DL: {invoiceBooking.dlNumber || "DL-0420198827361 (DigiLocker Verified)"}
+                      {invoiceBooking.dlNumber ? `DL: ${invoiceBooking.dlNumber} (Verify at Pickup)` : "DL: To be verified at pickup"}
                     </div>
                   </div>
                   <div className="text-right">
@@ -1132,7 +1132,7 @@ export default function CustomerBookingsPage() {
                   <strong>1. PARTIES:</strong> This Self-Drive Rental Agreement is made between RentiGo Fleet Partner (
                   <strong>{v?.agency?.name || "RentiGo Operations"}</strong>) and the registered Hirer (
                   <strong>{agreementBooking.customer?.firstName} {agreementBooking.customer?.lastName}</strong>, Driving License No:{" "}
-                  <strong>{agreementBooking.dlNumber || "DL Verified via DigiLocker"}</strong>).
+                  <strong>{agreementBooking.dlNumber || "To be verified at pickup"}</strong>).
                 </p>
                 <p>
                   <strong>2. PERMITTED DRIVER & SPEED GOVERNORS:</strong> The vehicle shall be driven solely by the verified Hirer.
@@ -1141,10 +1141,9 @@ export default function CustomerBookingsPage() {
                   Violations incur ₹1,000 fine per overspeed event.
                 </p>
                 <p>
-                  <strong>3. SECURITY DEPOSIT & PRE-AUTHORIZATION HOLD:</strong> A refundable security deposit hold of{" "}
-                  <strong>{formatCurrency(agreementBooking.securityDeposit)}</strong> was pre-authorized via Razorpay/UPI.
-                  Upon vehicle return in clean, undamaged condition with zero pending challans, the pre-auth hold is automatically released
-                  within 24 hours.
+                  <strong>3. SECURITY DEPOSIT (BETA SETTLEMENT):</strong> A refundable security deposit of{" "}
+                  <strong>{formatCurrency(agreementBooking.securityDeposit)}</strong> is settled directly with the rental agency at pickup (online Razorpay/UPI pre-authorization is not active in Beta).
+                  Upon vehicle return in clean, undamaged condition with zero pending dues, the deposit is reconciled offline by the agency.
                 </p>
                 <p>
                   <strong>4. FUEL & CLEANLINESS POLICY:</strong> Same-to-same policy applies. If vehicle was provided at 100% fuel/charge,
@@ -1173,7 +1172,7 @@ export default function CustomerBookingsPage() {
                   className="flex-1 text-xs font-bold gap-2 bg-emerald-600 hover:bg-emerald-700 text-white"
                 >
                   <Download className="h-4 w-4" />
-                  <span>Download Agreement PDF</span>
+                  <span>Print / Save Summary (Beta Draft)</span>
                 </Button>
               </div>
             </div>

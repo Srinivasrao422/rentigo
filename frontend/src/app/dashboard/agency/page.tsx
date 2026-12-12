@@ -251,7 +251,7 @@ export default function AgencyDashboardPage() {
       });
 
       toast.success(
-        `Return inspected & completed! Security deposit refund of ₹${netRefund.toLocaleString("en-IN")} released.`
+        `Return inspected & completed! Calculated net deposit settlement: ₹${netRefund.toLocaleString("en-IN")} (settle offline with customer in Beta).`
       );
       setReturnBooking(null);
       fetchData();
@@ -686,7 +686,7 @@ export default function AgencyDashboardPage() {
                       </span>
                       <span className="inline-flex items-center gap-1 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 px-2 py-0.2 text-[10px] font-bold border border-blue-200 dark:border-blue-800">
                         <FileCheck2 className="h-3 w-3" />
-                        <span>DigiLocker KYC: Verified</span>
+                        <span>DL Check: Verify at Pickup</span>
                       </span>
                     </div>
 
@@ -1492,7 +1492,7 @@ export default function AgencyDashboardPage() {
                   className="rounded text-blue-600 focus:ring-blue-500 h-4 w-4"
                 />
                 <span className="font-semibold text-gray-800 dark:text-gray-200">
-                  Original Physical Driving License verified against DigiLocker
+                  Original Physical Driving License verified in person
                 </span>
               </label>
 

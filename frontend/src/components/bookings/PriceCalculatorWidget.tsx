@@ -152,7 +152,7 @@ export default function PriceCalculatorWidget({
   };
 
   const deliveryFee = isDoorstepDelivery ? 350 : 0;
-  const modalTotal = (quote?.totalAmount || 0) + deliveryFee;
+  const modalTotal = Number(quote?.totalAmount || 0) + Number(deliveryFee);
 
   return (
     <div className="rounded-2xl border border-gray-200/80 bg-white p-6 shadow-xl dark:border-gray-800 dark:bg-gray-900 sticky top-24">
@@ -372,7 +372,7 @@ export default function PriceCalculatorWidget({
 
         <p className="text-center text-[11px] text-gray-500 flex items-center justify-center gap-1">
           <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-          <span>Security deposit pre-auth hold only. Released within 24 hrs of return.</span>
+          <span>No online charge in Beta. Payment &amp; refundable deposit settled at pickup.</span>
         </p>
       </div>
 
@@ -380,7 +380,7 @@ export default function PriceCalculatorWidget({
       <Dialog
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
-        title="Confirm Rental & Payment Pre-Auth"
+        title="Confirm Booking Request (Beta)"
         description={`Reserve ${vehicle.brand} ${vehicle.model} (${vehicle.year})`}
       >
         <form onSubmit={handleConfirmBooking} className="space-y-4 max-h-[80vh] overflow-y-auto pr-1">
@@ -396,7 +396,7 @@ export default function PriceCalculatorWidget({
               <div>Dates: {startDate} to {endDate}</div>
               <div>Base Rental: {formatCurrency(quote?.basePrice || 0)}</div>
               <div>GST Tax (18%): {formatCurrency(quote?.taxAmount || 0)}</div>
-              <div>Deposit Hold: {formatCurrency(quote?.securityDeposit || 0)}</div>
+              <div>Est. Deposit: {formatCurrency(quote?.securityDeposit || 0)}</div>
               {isDoorstepDelivery && <div>Doorstep Delivery: +₹350</div>}
               <div className="col-span-2 pt-1 font-bold text-blue-950 dark:text-blue-100 border-t border-blue-200/60 dark:border-blue-800/60 flex justify-between">
                 <span>Final Payable:</span>
@@ -410,11 +410,11 @@ export default function PriceCalculatorWidget({
             <div className="flex items-center justify-between">
               <label htmlFor="dl-number" className="block text-xs font-bold text-gray-800 dark:text-gray-200 flex items-center gap-1.5">
                 <FileCheck className="h-4 w-4 text-emerald-600" />
-                <span>Driver’s License (Parivahan KYC)</span>
+                <span>Driver’s License Number</span>
               </label>
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200">
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-900 dark:text-amber-200">
                 <CheckCircle2 className="h-3 w-3" />
-                <span>DigiLocker Verified</span>
+                <span>Verified at Pickup (Beta)</span>
               </span>
             </div>
             <input
@@ -427,7 +427,7 @@ export default function PriceCalculatorWidget({
               className="w-full rounded-lg border border-gray-300 p-2 text-xs uppercase font-mono text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-700 dark:bg-gray-800 dark:text-white"
             />
             <p className="text-[10px] text-gray-500">
-              Verified instantly against Ministry of Road Transport database for self-drive authorization.
+              Recorded for agency verification at pickup. Automated DigiLocker KYC is not enabled in Beta.
             </p>
           </div>
 
@@ -493,10 +493,10 @@ export default function PriceCalculatorWidget({
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-gray-800 dark:text-gray-200 flex items-center gap-1.5">
                 <CreditCard className="h-4 w-4 text-purple-600" />
-                <span>Payment & Security Deposit Pre-Auth</span>
+                <span>Preferred Settlement (Pay at Pickup)</span>
               </span>
-              <span className="text-[10px] font-semibold text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950 px-2 py-0.5 rounded">
-                Pre-Auth Hold: {formatCurrency(quote?.securityDeposit || 0)}
+              <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950 px-2 py-0.5 rounded">
+                Est. Deposit: {formatCurrency(quote?.securityDeposit || 0)}
               </span>
             </div>
 
@@ -511,7 +511,7 @@ export default function PriceCalculatorWidget({
                 }`}
               >
                 <div className="text-xs">UPI</div>
-                <div className="text-[9px] text-gray-500">GPay / PhonePe</div>
+                <div className="text-[9px] text-gray-500">At Pickup</div>
               </button>
               <button
                 type="button"
@@ -522,8 +522,8 @@ export default function PriceCalculatorWidget({
                     : "border-gray-200 hover:border-gray-300 text-gray-700 dark:border-gray-700 dark:text-gray-300"
                 }`}
               >
-                <div className="text-xs">Card Pre-Auth</div>
-                <div className="text-[9px] text-gray-500">Razorpay Hold</div>
+                <div className="text-xs">Card</div>
+                <div className="text-[9px] text-gray-500">At Pickup</div>
               </button>
               <button
                 type="button"
@@ -534,40 +534,40 @@ export default function PriceCalculatorWidget({
                     : "border-gray-200 hover:border-gray-300 text-gray-700 dark:border-gray-700 dark:text-gray-300"
                 }`}
               >
-                <div className="text-xs">NetBanking</div>
-                <div className="text-[9px] text-gray-500">All Indian Banks</div>
+                <div className="text-xs">Bank / Cash</div>
+                <div className="text-[9px] text-gray-500">At Pickup</div>
               </button>
             </div>
 
             {paymentMethod === "UPI" && (
               <div className="pt-1">
                 <label className="block text-[11px] font-semibold text-gray-700 dark:text-gray-300 mb-1">
-                  VPA / UPI ID for Instant Collect Request
+                  Optional Reference UPI ID (for agency note only)
                 </label>
                 <input
                   type="text"
                   value={upiId}
                   onChange={(e) => setUpiId(e.target.value)}
-                  placeholder="e.g. mobile@okhdfcbank or user@paytm"
+                  placeholder="e.g. mobile@okhdfcbank (optional)"
                   className="w-full rounded-lg border border-gray-300 p-2 text-xs font-mono text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-gray-700 dark:bg-gray-800 dark:text-white"
                 />
               </div>
             )}
 
-            <div className="rounded-lg bg-gray-100 p-2 text-[10px] text-gray-600 dark:bg-gray-900 dark:text-gray-400 flex items-start gap-1.5">
-              <Info className="h-3.5 w-3.5 text-blue-500 flex-shrink-0 mt-0.5" />
+            <div className="rounded-lg bg-amber-50/80 border border-amber-200 p-2 text-[10px] text-amber-900 dark:bg-amber-950/40 dark:border-amber-900 dark:text-amber-200 flex items-start gap-1.5">
+              <Info className="h-3.5 w-3.5 text-amber-600 flex-shrink-0 mt-0.5" />
               <span>
-                <strong>Deposit Hold Guarantee:</strong> The security deposit of {formatCurrency(quote?.securityDeposit || 0)} is only a pre-authorized hold on your account. It will NOT be debited and is released within 24 hours of safe vehicle return.
+                <strong>Beta Notice:</strong> Online payment gateway and Razorpay/UPI deposit pre-authorization are not active in Beta. Submitting sends a booking request only—no online charge or hold is placed. Estimated refundable deposit ({formatCurrency(quote?.securityDeposit || 0)}) is settled directly with the agency at pickup.
               </span>
             </div>
           </div>
 
-          {/* Feature 5: WhatsApp & SMS Booking Alerts */}
+          {/* Feature 5: Contact Preference */}
           <div className="rounded-xl border border-gray-200 p-3 bg-gray-50/50 dark:border-gray-800 dark:bg-gray-800/40 space-y-2">
             <div className="flex items-center justify-between">
               <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-gray-800 dark:text-gray-200">
                 <Smartphone className="h-4 w-4 text-emerald-600" />
-                <span>Instant WhatsApp Pass & SMS</span>
+                <span>Include Contact Phone for Agency Pickup Coordination</span>
               </label>
               <input
                 type="checkbox"
@@ -586,7 +586,7 @@ export default function PriceCalculatorWidget({
                   className="w-full rounded-lg border border-gray-300 p-2 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 dark:border-gray-700 dark:bg-gray-800 dark:text-white font-mono"
                 />
                 <p className="text-[10px] text-gray-500 mt-1">
-                  Receive instant reservation confirmation, QR pass, and pickup GPS navigation directly on WhatsApp.
+                  Saved on your booking request for agency coordination (automated WhatsApp/SMS dispatch is disabled in Beta).
                 </p>
               </div>
             )}
@@ -619,7 +619,7 @@ export default function PriceCalculatorWidget({
               isLoading={isSubmitting}
               className="flex-1 font-bold bg-blue-600 hover:bg-blue-700 text-white"
             >
-              Confirm & Pre-Authorize
+              Confirm & Request Booking
             </Button>
           </div>
         </form>
