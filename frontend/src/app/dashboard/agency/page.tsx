@@ -124,16 +124,16 @@ export default function AgencyDashboardPage() {
     setIsLoading(true);
     try {
       const [statsData, vehiclesData, bookingsData, maintData] = await Promise.all([
-        apiRequest("/agencies/dashboard", { requiresAuth: true }).catch(() => null),
-        apiRequest("/agencies/vehicles", { requiresAuth: true }).catch(() => []),
-        apiRequest("/bookings/agency", { requiresAuth: true }).catch(() => []),
-        apiRequest("/agencies/maintenance", { requiresAuth: true }).catch(() => []),
+        apiRequest("/agencies/dashboard", { requiresAuth: true, cache: "no-store" }).catch(() => null),
+        apiRequest("/agencies/vehicles", { requiresAuth: true, cache: "no-store" }).catch(() => null),
+        apiRequest("/bookings/agency", { requiresAuth: true, cache: "no-store" }).catch(() => null),
+        apiRequest("/agencies/maintenance", { requiresAuth: true, cache: "no-store" }).catch(() => null),
       ]);
 
       if (statsData) setStats(statsData);
-      setVehicles(Array.isArray(vehiclesData) ? vehiclesData : []);
-      setBookings(Array.isArray(bookingsData) ? bookingsData : []);
-      setMaintenanceList(Array.isArray(maintData) ? maintData : []);
+      if (Array.isArray(vehiclesData)) setVehicles(vehiclesData);
+      if (Array.isArray(bookingsData)) setBookings(bookingsData);
+      if (Array.isArray(maintData)) setMaintenanceList(maintData);
     } catch (err: any) {
       toast.error(err.message || "Failed to load agency operations data");
     } finally {
@@ -265,10 +265,11 @@ export default function AgencyDashboardPage() {
   // Handle Add New Vehicle
   const handleCreateVehicle = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingVehicle) return;
     setIsSubmittingVehicle(true);
 
     try {
-      await apiRequest("/vehicles", {
+      const createdVehicle = await apiRequest("/vehicles", {
         method: "POST",
         requiresAuth: true,
         body: JSON.stringify({
@@ -279,11 +280,27 @@ export default function AgencyDashboardPage() {
         }),
       });
 
+      if (createdVehicle?.id) {
+        setVehicles((prev) => {
+          const filtered = prev.filter((v) => v.id !== createdVehicle.id);
+          return [createdVehicle, ...filtered];
+        });
+        setStats((prev: any) =>
+          prev
+            ? {
+                ...prev,
+                totalVehicles:
+                  typeof prev.totalVehicles === "number" ? prev.totalVehicles + 1 : prev.totalVehicles,
+              }
+            : prev
+        );
+      }
+
       toast.success("Vehicle submitted! It will appear in public catalog once approved by Admin.");
       setIsAddVehicleOpen(false);
       setNewVehicle((prev) => ({ ...prev, vehicleNumber: "" }));
-      fetchData();
       setActiveTab("FLEET");
+      await fetchData();
     } catch (err: any) {
       toast.error(err.message || "Failed to add vehicle");
     } finally {

@@ -170,6 +170,7 @@ function jsonResponse(data: any, status = 200, startMs?: number, path?: string) 
   return NextResponse.json(data, {
     status,
     headers: {
+      "Cache-Control": "no-store, no-cache, must-revalidate",
       "Access-Control-Allow-Origin": resolveAllowedOrigin(),
       "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
