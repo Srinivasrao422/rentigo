@@ -1297,9 +1297,11 @@ export async function POST(
 
     const safeRole: "CUSTOMER" | "AGENCY_OWNER" =
       role === "AGENCY_OWNER" ? "AGENCY_OWNER" : "CUSTOMER";
+    const resolvedAgencyName = String(body.agency?.name || agencyName || "").trim();
+    const resolvedCity = String(body.agency?.city || city || "Bengaluru").trim();
 
     const userId = `u-${Date.now()}`;
-    const agencyId = safeRole === "AGENCY_OWNER" && agencyName ? `ag-${Date.now()}` : undefined;
+    const agencyId = safeRole === "AGENCY_OWNER" && resolvedAgencyName ? `ag-${Date.now()}` : undefined;
     const rawVerifyToken = crypto.randomBytes(24).toString("hex");
 
     const newUser: StoreUser = {
@@ -1323,8 +1325,8 @@ export async function POST(
         ? {
             agency: {
               id: agencyId,
-              name: agencyName,
-              city: city || "Bengaluru",
+              name: resolvedAgencyName,
+              city: resolvedCity,
             },
           }
         : {}),

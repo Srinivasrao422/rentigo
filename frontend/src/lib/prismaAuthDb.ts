@@ -42,6 +42,12 @@ export async function pgRegister(body: any, request: NextRequest) {
   }
 
   const safeRole = body.role === "AGENCY_OWNER" ? "AGENCY_OWNER" : "CUSTOMER";
+  const agencyInput = body.agency && typeof body.agency === "object" ? body.agency : {};
+  const agencyName = String(agencyInput.name || body.agencyName || "").trim();
+  if (safeRole === "AGENCY_OWNER" && !agencyName) {
+    return { status: 400, message: "Agency business name is required for rental agency registration" };
+  }
+
   const rawVerifyToken = crypto.randomBytes(32).toString("hex");
   const verifyHours = Number(process.env.EMAIL_VERIFY_TTL_HOURS || 24);
 
@@ -61,18 +67,18 @@ export async function pgRegister(body: any, request: NextRequest) {
         emailVerifyResentAt: new Date(),
         mfaEnabled: false,
         mfaRecoveryCodes: [],
-        ...(safeRole === "AGENCY_OWNER" && body.agencyName
+        ...(safeRole === "AGENCY_OWNER"
           ? {
               agency: {
                 create: {
-                  name: body.agencyName,
-                  description: "Independent rental fleet on RentiGo.",
-                  address: body.address || "100 Main St",
-                  city: body.city || "Bengaluru",
-                  state: body.state || "KA",
-                  postalCode: body.postalCode || "560001",
-                  contactPhone: body.phone || "+91 98000 00000",
-                  contactEmail: email,
+                  name: agencyName,
+                  description: agencyInput.description || "Independent rental fleet on RentiGo.",
+                  address: agencyInput.address || body.address || "100 Main St",
+                  city: agencyInput.city || body.city || "Bengaluru",
+                  state: agencyInput.state || body.state || "KA",
+                  postalCode: agencyInput.postalCode || body.postalCode || "560001",
+                  contactPhone: agencyInput.contactPhone || body.phone || "+91 98000 00000",
+                  contactEmail: agencyInput.contactEmail || email,
                   isApproved: false,
                 },
               },

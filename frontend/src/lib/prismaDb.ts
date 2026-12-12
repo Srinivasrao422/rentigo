@@ -275,7 +275,7 @@ export async function pgCreateBooking(customerId: string, body: any) {
 
       return { booking };
       },
-      { isolationLevel: "Serializable" }
+      { isolationLevel: "Serializable", maxWait: 10000, timeout: 15000 }
     );
   } catch (err: any) {
     if (err?.code === "P2034" || err?.message?.includes("could not serialize")) {
@@ -597,52 +597,70 @@ export async function pgCreateVehicle(user: any, body: any) {
     return { status: 400, message: "agencyId is required" };
   }
 
-  const created = await prisma.vehicle.create({
-    data: {
-      agencyId: targetAgencyId,
-      vehicleNumber: body.vehicleNumber || `KA-03-${Math.floor(1000 + Math.random() * 9000)}`,
-      brand: body.brand,
-      model: body.model,
-      year: parseInt(body.year, 10) || 2024,
-      type: body.type,
-      category: body.category || "SEDAN",
-      fuelType: body.fuelType,
-      transmission: body.transmission,
-      seatingCapacity: parseInt(body.seatingCapacity, 10) || 4,
-      mileage: body.mileage || "18 km/l",
-      description: body.description || "",
-      features: Array.isArray(body.features) ? body.features : ["Air Conditioning", "Bluetooth"],
-      status: "AVAILABLE",
-      approvalStatus: "PENDING",
-      pricing: {
-        create: {
-          dailyRate: parseFloat(body.pricing?.dailyRate || body.dailyRate || 1500),
-          weeklyRate: parseFloat(body.pricing?.weeklyRate || body.weeklyRate || 9000),
-          monthlyRate: parseFloat(body.pricing?.monthlyRate || body.monthlyRate || 32000),
-          securityDeposit: parseFloat(body.pricing?.securityDeposit || body.securityDeposit || 5000),
-          lateFeePerHour: parseFloat(body.pricing?.lateFeePerHour || 250),
-          currency: "INR",
+  const brand = String(body.brand || "").trim();
+  const model = String(body.model || "").trim();
+  if (!brand || !model || !body.type || !body.fuelType || !body.transmission) {
+    return { status: 400, message: "brand, model, type, fuelType, and transmission are required" };
+  }
+
+  const dailyRate = Number(body.pricing?.dailyRate ?? body.dailyRate ?? 1500);
+  if (!Number.isFinite(dailyRate) || dailyRate <= 0) {
+    return { status: 400, message: "dailyRate must be a positive number" };
+  }
+
+  try {
+    const created = await prisma.vehicle.create({
+      data: {
+        agencyId: targetAgencyId,
+        vehicleNumber: String(body.vehicleNumber || `KA-03-${Math.floor(1000 + Math.random() * 9000)}`).trim().toUpperCase(),
+        brand,
+        model,
+        year: parseInt(body.year, 10) || 2024,
+        type: body.type,
+        category: body.category || "SEDAN",
+        fuelType: body.fuelType,
+        transmission: body.transmission,
+        seatingCapacity: parseInt(body.seatingCapacity, 10) || 4,
+        mileage: body.mileage || "18 km/l",
+        description: body.description || "",
+        features: Array.isArray(body.features) ? body.features : ["Air Conditioning", "Bluetooth"],
+        status: "AVAILABLE",
+        approvalStatus: "PENDING",
+        pricing: {
+          create: {
+            dailyRate,
+            weeklyRate: Number(body.pricing?.weeklyRate ?? body.weeklyRate ?? dailyRate * 6),
+            monthlyRate: Number(body.pricing?.monthlyRate ?? body.monthlyRate ?? dailyRate * 22),
+            securityDeposit: Number(body.pricing?.securityDeposit ?? body.securityDeposit ?? 5000),
+            lateFeePerHour: Number(body.pricing?.lateFeePerHour ?? 250),
+            currency: "INR",
+          },
+        },
+        images: {
+          create: body.images?.length
+            ? body.images.map((img: any, idx: number) => ({
+                url: img.url || img,
+                isPrimary: idx === 0,
+              }))
+            : [
+                {
+                  url: "https://images.unsplash.com/photo-1549399542-7e3f8b79c341?auto=format&fit=crop&w=1200&q=80",
+                  isPrimary: true,
+                  caption: "Front view",
+                },
+              ],
         },
       },
-      images: {
-        create: body.images?.length
-          ? body.images.map((img: any, idx: number) => ({
-              url: img.url || img,
-              isPrimary: idx === 0,
-            }))
-          : [
-              {
-                url: "https://images.unsplash.com/photo-1549399542-7e3f8b79c341?auto=format&fit=crop&w=1200&q=80",
-                isPrimary: true,
-                caption: "Front view",
-              },
-            ],
-      },
-    },
-    include: { pricing: true, images: true, agency: true },
-  });
+      include: { pricing: true, images: true, agency: true },
+    });
 
-  return { status: 201, data: created };
+    return { status: 201, data: created };
+  } catch (err: any) {
+    if (err?.code === "P2002") {
+      return { status: 409, message: "A vehicle with this registration plate already exists" };
+    }
+    throw err;
+  }
 }
 
 export async function pgUpdateVehicleStatus(vehicleId: string, user: any, status: string) {

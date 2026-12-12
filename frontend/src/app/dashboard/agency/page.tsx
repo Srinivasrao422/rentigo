@@ -281,6 +281,7 @@ export default function AgencyDashboardPage() {
 
       toast.success("Vehicle submitted! It will appear in public catalog once approved by Admin.");
       setIsAddVehicleOpen(false);
+      setNewVehicle((prev) => ({ ...prev, vehicleNumber: "" }));
       fetchData();
       setActiveTab("FLEET");
     } catch (err: any) {
@@ -1860,7 +1861,7 @@ export default function AgencyDashboardPage() {
                 type="number"
                 required
                 min={2018}
-                max={2026}
+                max={new Date().getFullYear() + 1}
                 value={newVehicle.year}
                 onChange={(e) => setNewVehicle({ ...newVehicle, year: Number(e.target.value) })}
                 className="w-full rounded-lg border border-gray-300 p-2 text-xs dark:bg-gray-800 dark:border-gray-700"
