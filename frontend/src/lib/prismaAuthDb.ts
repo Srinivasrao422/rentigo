@@ -206,6 +206,7 @@ export async function pgRegister(body: any, request: NextRequest) {
     firstName: created.user.firstName,
     userId: created.user.id,
     expiresHours: verifyHours,
+    role: created.user.role,
   });
 
   return {
@@ -432,6 +433,7 @@ export async function pgResendVerification(email: string) {
     firstName: user.firstName,
     userId: user.id,
     expiresHours: verifyHours,
+    role: user.role,
   });
   return {
     status: 200,

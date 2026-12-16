@@ -11,15 +11,31 @@ export type EmailDispatchState =
   | "BOUNCED"
   | "UNCONFIGURED";
 
+export type EmailProviderName = "resend" | "brevo" | "unconfigured";
+
 export interface EmailSendResult {
   accepted: boolean;
   delivered: boolean;
   status: EmailDispatchState;
-  provider: "resend" | "unconfigured";
+  provider: EmailProviderName;
   providerMessageId?: string;
   dispatchId?: string;
   reason?: string;
 }
+
+export interface BrevoSendPayload {
+  sender: { name?: string; email: string };
+  to: Array<{ email: string }>;
+  subject: string;
+  htmlContent: string;
+  textContent: string;
+}
+
+export type BrevoTransport = (
+  payload: BrevoSendPayload,
+  apiKey: string,
+  timeoutMs: number
+) => Promise<{ messageId?: string; error?: { message?: string; statusCode?: number } | null }>;
 
 export interface ResendSendPayload {
   from: string;
@@ -35,9 +51,62 @@ export type ResendTransport = (
 ) => Promise<{ id?: string; error?: { message?: string; statusCode?: number } | null }>;
 
 let testTransportOverride: ResendTransport | null = null;
+let testBrevoTransportOverride: BrevoTransport | null = null;
 
 export function setResendTransportForTests(fn: ResendTransport | null) {
   testTransportOverride = fn;
+}
+
+export function setBrevoTransportForTests(fn: BrevoTransport | null) {
+  testBrevoTransportOverride = fn;
+}
+
+export function resolveEmailProvider(): {
+  provider: "brevo" | "resend" | "invalid";
+  configured: boolean;
+  reason?: string;
+} {
+  const explicit = process.env.EMAIL_PROVIDER?.trim().toLowerCase();
+  if (explicit) {
+    if (explicit === "brevo") {
+      const hasKey = Boolean(process.env.BREVO_API_KEY?.trim());
+      return hasKey
+        ? { provider: "brevo", configured: true }
+        : { provider: "brevo", configured: false, reason: "BREVO_API_KEY is not configured." };
+    }
+    if (explicit === "resend") {
+      const hasKey = Boolean(process.env.RESEND_API_KEY?.trim());
+      return hasKey
+        ? { provider: "resend", configured: true }
+        : { provider: "resend", configured: false, reason: "RESEND_API_KEY is not configured." };
+    }
+    return {
+      provider: "invalid",
+      configured: false,
+      reason: `Unsupported EMAIL_PROVIDER: ${explicit}`,
+    };
+  }
+
+  if (process.env.BREVO_API_KEY?.trim() && !process.env.RESEND_API_KEY?.trim()) {
+    return { provider: "brevo", configured: true };
+  }
+  if (process.env.RESEND_API_KEY?.trim()) {
+    return { provider: "resend", configured: true };
+  }
+  return {
+    provider: "resend",
+    configured: false,
+    reason: "Transactional email provider API key is not configured.",
+  };
+}
+
+export function parseSenderAddress(rawFrom: string): { name?: string; email: string } {
+  const trimmed = rawFrom.trim();
+  const match = trimmed.match(/^([^<>]+)<\s*([^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)\s*>$/);
+  if (match) {
+    return { name: match[1].trim(), email: match[2].trim() };
+  }
+  return { email: trimmed };
 }
 
 export function escapeHtml(input: string): string {
@@ -145,6 +214,63 @@ async function callResendWithTimeout(
   }
 }
 
+async function callBrevoWithTimeout(
+  payload: BrevoSendPayload,
+  apiKey: string,
+  timeoutMs: number
+): Promise<{ messageId?: string; error?: { message?: string; statusCode?: number } | null }> {
+  if (testBrevoTransportOverride) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        testBrevoTransportOverride(payload, apiKey, timeoutMs),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Email provider request timeout")), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        "api-key": apiKey,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      let safeMsg = `Brevo request failed (${res.status})`;
+      if (res.status === 401) safeMsg = "Brevo authentication failed (401)";
+      else if (res.status === 403) safeMsg = "Brevo sender or account permission rejected (403)";
+      else if (res.status === 429) safeMsg = "Brevo rate limit exceeded (429)";
+      else if (res.status === 400 && data?.message) safeMsg = `Brevo validation error (400): ${String(data.message).slice(0, 120)}`;
+      return { error: { message: safeMsg, statusCode: res.status } };
+    }
+
+    return {
+      messageId: data?.messageId ? String(data.messageId) : undefined,
+      error: data?.messageId ? null : { message: "Brevo response missing messageId", statusCode: 502 },
+    };
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      throw new Error("Email provider request timeout");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function sendTransactionalEmail(params: {
   to: string;
   subject: string;
@@ -155,10 +281,11 @@ export async function sendTransactionalEmail(params: {
   timeoutMs?: number;
   maxRetries?: number;
 }): Promise<EmailSendResult> {
-  const resendKey = process.env.RESEND_API_KEY?.trim();
+  const resolved = resolveEmailProvider();
   const sender = validateEmailFrom();
   const recipientHash = hashRecipientEmail(params.to);
   const prisma = getPrismaClient();
+  const providerName = resolved.provider === "invalid" ? "resend" : resolved.provider;
 
   let dispatchId: string | undefined;
   if (prisma) {
@@ -168,9 +295,9 @@ export async function sendTransactionalEmail(params: {
           userId: params.userId || null,
           emailType: params.emailType || "TRANSACTIONAL",
           recipientHash,
-          status: resendKey ? "PENDING" : "FAILED",
-          provider: "resend",
-          errorMessage: resendKey ? null : "RESEND_API_KEY is not configured.",
+          status: resolved.configured ? "PENDING" : "FAILED",
+          provider: providerName,
+          errorMessage: resolved.configured ? null : resolved.reason || "Provider not configured.",
         },
       });
       dispatchId = row.id;
@@ -179,14 +306,14 @@ export async function sendTransactionalEmail(params: {
     }
   }
 
-  if (!resendKey) {
+  if (!resolved.configured || resolved.provider === "invalid") {
     return {
       accepted: false,
       delivered: false,
-      status: "UNCONFIGURED",
-      provider: "unconfigured",
+      status: resolved.provider === "invalid" ? "FAILED" : "UNCONFIGURED",
+      provider: resolved.provider === "invalid" ? "unconfigured" : "unconfigured",
       dispatchId,
-      reason: "Transactional email provider (RESEND_API_KEY) is not configured.",
+      reason: resolved.reason || "Transactional email provider is not configured.",
     };
   }
 
@@ -203,7 +330,7 @@ export async function sendTransactionalEmail(params: {
       accepted: false,
       delivered: false,
       status: "FAILED",
-      provider: "resend",
+      provider: resolved.provider,
       dispatchId,
       reason: sender.reason,
     };
@@ -211,7 +338,7 @@ export async function sendTransactionalEmail(params: {
 
   const timeoutMs = params.timeoutMs ?? Number(process.env.EMAIL_TIMEOUT_MS || 8000);
   const maxRetries = params.maxRetries ?? Number(process.env.EMAIL_MAX_RETRIES || 2);
-  let lastError = "Failed to send email via Resend.";
+  let lastError = `Failed to send email via ${resolved.provider}.`;
 
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
     if (prisma && dispatchId) {
@@ -224,26 +351,49 @@ export async function sendTransactionalEmail(params: {
     }
 
     try {
-      const result = await callResendWithTimeout(
-        {
-          from: sender.value,
-          to: [params.to.trim().toLowerCase()],
-          subject: params.subject,
-          html: params.html,
-          text: params.text,
-        },
-        resendKey,
-        timeoutMs
-      );
+      let providerMessageId: string | undefined;
+      let errObj: { message?: string; statusCode?: number } | null | undefined;
 
-      if (!result.error && result.id) {
+      if (resolved.provider === "brevo") {
+        const brevoKey = process.env.BREVO_API_KEY!.trim();
+        const res = await callBrevoWithTimeout(
+          {
+            sender: parseSenderAddress(sender.value),
+            to: [{ email: params.to.trim().toLowerCase() }],
+            subject: params.subject,
+            htmlContent: params.html,
+            textContent: params.text,
+          },
+          brevoKey,
+          timeoutMs
+        );
+        providerMessageId = res.messageId;
+        errObj = res.error;
+      } else {
+        const resendKey = process.env.RESEND_API_KEY!.trim();
+        const res = await callResendWithTimeout(
+          {
+            from: sender.value,
+            to: [params.to.trim().toLowerCase()],
+            subject: params.subject,
+            html: params.html,
+            text: params.text,
+          },
+          resendKey,
+          timeoutMs
+        );
+        providerMessageId = res.id;
+        errObj = res.error;
+      }
+
+      if (!errObj && providerMessageId) {
         if (prisma && dispatchId) {
           await prisma.emailDispatch
             .update({
               where: { id: dispatchId },
               data: {
                 status: "ACCEPTED",
-                providerMessageId: result.id,
+                providerMessageId,
                 errorMessage: null,
               },
             })
@@ -251,16 +401,16 @@ export async function sendTransactionalEmail(params: {
         }
         return {
           accepted: true,
-          delivered: false, // Delivery is only confirmed via Resend webhook
+          delivered: false,
           status: "ACCEPTED",
-          provider: "resend",
-          providerMessageId: result.id,
+          provider: resolved.provider,
+          providerMessageId,
           dispatchId,
         };
       }
 
-      lastError = result.error?.message || "Email provider rejected request.";
-      if (!isRetryableError(result.error?.statusCode, lastError) || attempt > maxRetries) {
+      lastError = errObj?.message || "Email provider rejected request.";
+      if (!isRetryableError(errObj?.statusCode, lastError) || attempt > maxRetries) {
         break;
       }
     } catch (err: any) {
@@ -286,7 +436,7 @@ export async function sendTransactionalEmail(params: {
     accepted: false,
     delivered: false,
     status: "FAILED",
-    provider: "resend",
+    provider: resolved.provider,
     dispatchId,
     reason: lastError,
   };
@@ -296,10 +446,15 @@ export function renderVerificationEmailTemplate(params: {
   firstName?: string;
   verificationUrl: string;
   expiresHours?: number;
+  role?: string;
 }) {
   const safeName = escapeHtml(params.firstName || "there");
   const safeUrl = escapeHtml(params.verificationUrl);
   const hours = params.expiresHours ?? 24;
+  const isAgency = params.role === "AGENCY_OWNER";
+  const introCopy = isAgency
+    ? "Welcome to RentiGo Fleet Operations. Please confirm your email address to activate your agency account security settings. Your agency profile and vehicle listings also remain subject to Admin approval before appearing in the public catalog."
+    : "Welcome to RentiGo. Please confirm your email address to activate your customer account security settings.";
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -318,7 +473,7 @@ export function renderVerificationEmailTemplate(params: {
             <td style="padding:28px;">
               <h1 style="margin:0 0 12px;font-size:20px;color:#0f172a;">Verify your email address</h1>
               <p style="margin:0 0 16px;font-size:14px;line-height:1.6;color:#334155;">
-                Hi ${safeName}, welcome to RentiGo. Please confirm your email address to activate your account security settings.
+                Hi ${safeName}, ${introCopy}
               </p>
               <p style="margin:24px 0;">
                 <a href="${safeUrl}" style="display:inline-block;background:#2563eb;color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;padding:12px 24px;border-radius:8px;">
@@ -425,12 +580,13 @@ export function renderPasswordResetEmailTemplate(params: {
 export async function sendVerificationEmail(
   to: string,
   verificationUrl: string,
-  opts?: { firstName?: string; userId?: string; expiresHours?: number }
+  opts?: { firstName?: string; userId?: string; expiresHours?: number; role?: string }
 ): Promise<EmailSendResult> {
   const tpl = renderVerificationEmailTemplate({
     firstName: opts?.firstName,
     verificationUrl,
     expiresHours: opts?.expiresHours,
+    role: opts?.role,
   });
   return sendTransactionalEmail({
     to,
