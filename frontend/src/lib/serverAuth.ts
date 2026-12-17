@@ -235,6 +235,21 @@ export function requireRoles(
     };
   }
 
+  if (auth.user.role === "ADMIN" && !auth.user.mfaEnabled) {
+    return {
+      user: null,
+      payload: null,
+      errorResponse: NextResponse.json(
+        {
+          success: false,
+          mfaEnrollmentRequired: true,
+          message: "Multi-factor authentication (TOTP) must be enabled for ADMIN access.",
+        },
+        { status: 403 }
+      ),
+    };
+  }
+
   return auth;
 }
 
@@ -338,6 +353,21 @@ export async function requireRolesAsync(
         {
           success: false,
           message: `Access denied: requires one of [${allowedRoles.join(", ")}]`,
+        },
+        { status: 403 }
+      ),
+    };
+  }
+
+  if (auth.user.role === "ADMIN" && !auth.user.mfaEnabled) {
+    return {
+      user: null,
+      payload: null,
+      errorResponse: NextResponse.json(
+        {
+          success: false,
+          mfaEnrollmentRequired: true,
+          message: "Multi-factor authentication (TOTP) must be enabled for ADMIN access.",
         },
         { status: 403 }
       ),
